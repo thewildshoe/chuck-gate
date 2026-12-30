@@ -1,0 +1,24 @@
+{
+  "comment": "Settings for REAL keys (build step 9). No made-up provider: the gate checks every provider against the system's own certificate list. server/setup.sh installs this file when its TRIAL line says 0. The operation list named here does not exist yet; it is written at step 9.",
+  "data_dir": "/var/lib/chuck-gate",
+  "page_origin": "https://GATE-NAME.TAILNET-NAME.ts.net",
+  "page_listen": [
+    "127.0.0.1",
+    8443
+  ],
+  "laptop_listen": [
+    "127.0.0.1",
+    8444
+  ],
+  "operations": "/opt/chuck-gate/releases/current/operations.json",
+  "setup_code_file": "/var/lib/chuck-gate/setup-code",
+  "certificate_check": {
+    "host": "GATE-NAME.TAILNET-NAME.ts.net",
+    "port": 443
+  },
+  "install_result": "/run/chuck-gate-install/result.json",
+  "release_source": {
+    "url": "https://RELEASE-ADDRESS/{fingerprint}.tar.gz",
+    "headers": {}
+  }
+}

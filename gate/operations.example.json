@@ -1,0 +1,157 @@
+{
+  "comment": "A made-up provider for the workshop. Prices are millionths of a dollar per million units. Every priced unit is held to its maximum either by a field the gate checks or writes (limits_unit) or by the size of the body (sized_units).",
+  "providers": {
+    "fakeprov": {
+      "host": "api.fake-provider.example",
+      "auth": {
+        "header": "Authorization",
+        "prefix": "Bearer "
+      },
+      "refused_before_work": [
+        400,
+        429
+      ]
+    }
+  },
+  "operations": {
+    "fakeprov.embed": {
+      "provider": "fakeprov",
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "fields": {
+        "model": {
+          "type": "model",
+          "required": true
+        },
+        "input": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "models": [
+        "fake-embed-1"
+      ],
+      "max_bytes": 7900,
+      "max_units": {
+        "tokens": 8000
+      },
+      "usage": {
+        "tokens": "usage.total_tokens"
+      },
+      "sized_units": {
+        "tokens": {
+          "min_bytes_per_unit": 1,
+          "overhead_units": 100
+        }
+      }
+    },
+    "fakeprov.write": {
+      "provider": "fakeprov",
+      "method": "POST",
+      "path": "/v1/write",
+      "fields": {
+        "model": {
+          "type": "model",
+          "required": true
+        },
+        "prompt": {
+          "type": "string",
+          "required": true
+        },
+        "max_tokens": {
+          "type": "int",
+          "max": 2000,
+          "limits_unit": "output_tokens"
+        }
+      },
+      "models": [
+        "fake-write-1",
+        "fake-write-unpriced"
+      ],
+      "max_bytes": 19900,
+      "max_units": {
+        "input_tokens": 20000,
+        "output_tokens": 2000
+      },
+      "usage": {
+        "input_tokens": "usage.input_tokens",
+        "output_tokens": "usage.output_tokens"
+      },
+      "sized_units": {
+        "input_tokens": {
+          "min_bytes_per_unit": 1,
+          "overhead_units": 100
+        }
+      }
+    },
+    "fakeprov.nested": {
+      "provider": "fakeprov",
+      "method": "POST",
+      "path": "/v1/nested",
+      "fields": {
+        "model": {
+          "type": "model",
+          "required": true
+        },
+        "text": {
+          "type": "string",
+          "required": true
+        },
+        "config": {
+          "type": "object",
+          "fields": {
+            "maxOutput": {
+              "type": "int",
+              "max": 1000,
+              "limits_unit": "output_tokens"
+            },
+            "thinkingBudget": {
+              "type": "int",
+              "max": 500,
+              "limits_unit": "thinking_tokens"
+            },
+            "temperature": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "models": [
+        "fake-nested-1"
+      ],
+      "max_bytes": 3900,
+      "max_units": {
+        "input_tokens": 4000,
+        "output_tokens": 1000,
+        "thinking_tokens": 500
+      },
+      "sized_units": {
+        "input_tokens": {
+          "min_bytes_per_unit": 1,
+          "overhead_units": 100
+        }
+      },
+      "usage": {
+        "input_tokens": "usage.in",
+        "output_tokens": "usage.out",
+        "thinking_tokens": "usage.thinking"
+      }
+    }
+  },
+  "prices": {
+    "fakeprov": {
+      "fake-embed-1": {
+        "tokens": 125000000
+      },
+      "fake-write-1": {
+        "input_tokens": 3000000,
+        "output_tokens": 15000000
+      },
+      "fake-nested-1": {
+        "input_tokens": 1000000,
+        "output_tokens": 10000000,
+        "thinking_tokens": 10000000
+      }
+    }
+  }
+}

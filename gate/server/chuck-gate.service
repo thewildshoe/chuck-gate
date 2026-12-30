@@ -1,0 +1,70 @@
+# The gate. The setup script COPIES this file to /etc/systemd/system once; a
+# release never replaces it (a change here takes a rebuild).
+# Runs as its own user, which owns nothing but /var/lib/chuck-gate.
+# The program files are read-only for it: it cannot rewrite itself.
+# NOT YET RUN ON A SERVER. Checked for syntax only (systemd-analyze verify).
+[Unit]
+Description=Chuck gate (keys, budgets, approvals, log)
+# Start only after the clock has been set from the network: the gate refuses
+# to work with a clock that is behind its own log.
+After=network-online.target time-sync.target tailscaled.service
+Wants=network-online.target time-sync.target
+# Never before the setup script has finished: it closes the logins first and
+# writes this marker as its last step but one.
+ConditionPathExists=/var/lib/chuck-gate-setup-done
+
+[Service]
+Type=simple
+User=chuck-gate
+Group=chuck-gate
+WorkingDirectory=/opt/chuck-gate/releases/current
+ExecStart=/usr/bin/python3 -s -B -m chuck_gate.serve /etc/chuck-gate/gate.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StateDirectory=chuck-gate
+StateDirectoryMode=0700
+
+# What the gate may touch
+ProtectSystem=strict
+ReadWritePaths=/var/lib/chuck-gate
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# What the gate may do
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Never the cloud's "metadata" address: it hands out the text the server was
+# created with, and a login token of the cloud project if one is attached.
+# CHECK on the server that name lookups still work with this line.
+IPAddressDeny=169.254.169.254
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# a call outside the list gets "not permitted" instead of ending the gate
+SystemCallErrorNumber=EPERM
+
+# Keys are in the gate's memory: no memory dump is ever written
+LimitCORE=0
+# Bounds, to be set from measurements on the real server
+MemoryMax=400M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

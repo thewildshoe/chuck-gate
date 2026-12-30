@@ -1,0 +1,10 @@
+{
+  "listen": [
+    "127.0.0.1",
+    8445
+  ],
+  "cert": "/etc/chuck-gate/made-up-provider/cert.pem",
+  "key": "/etc/chuck-gate/made-up-provider/key.pem",
+  "name": "api.fake-provider.example",
+  "fake_key": "fk-test-NOT-A-REAL-KEY-0123456789abcdef"
+}

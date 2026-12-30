@@ -1,0 +1,33 @@
+{
+  "comment": "TRIAL settings: the gate with the made-up provider and a made-up key (build step 5). The status page says TEST MODE. server/setup.sh installs this file while its TRIAL line says 1. GATE-NAME is the server's name on the private network; it is chosen once, because passkeys are tied to it.",
+  "data_dir": "/var/lib/chuck-gate",
+  "page_origin": "https://GATE-NAME.TAILNET-NAME.ts.net",
+  "page_listen": [
+    "127.0.0.1",
+    8443
+  ],
+  "laptop_listen": [
+    "127.0.0.1",
+    8444
+  ],
+  "operations": "/opt/chuck-gate/releases/current/operations.example.json",
+  "setup_code_file": "/var/lib/chuck-gate/setup-code",
+  "certificate_check": {
+    "host": "GATE-NAME.TAILNET-NAME.ts.net",
+    "port": 443
+  },
+  "install_result": "/run/chuck-gate-install/result.json",
+  "release_source": {
+    "url": "https://RELEASE-ADDRESS/{fingerprint}.tar.gz",
+    "headers": {}
+  },
+  "test_provider": {
+    "ca_file": "/etc/chuck-gate/made-up-provider/cert.pem",
+    "dial": {
+      "api.fake-provider.example": [
+        "127.0.0.1",
+        8445
+      ]
+    }
+  }
+}

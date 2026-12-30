@@ -1,0 +1,11 @@
+# Starts the installer when the gate leaves a request (an update approved on
+# the page). NOT YET RUN ON A SERVER.
+[Unit]
+Description=Watch for an approved update of the Chuck gate
+
+[Path]
+PathChanged=/var/lib/chuck-gate/install-request.json
+Unit=chuck-gate-install.service
+
+[Install]
+WantedBy=multi-user.target

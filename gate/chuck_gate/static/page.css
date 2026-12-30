@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; }
+body { font: 16px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 40rem; padding: 0.75rem; }
+header { display: flex; justify-content: space-between; align-items: center; }
+h1 { font-size: 1.4rem; margin: 0.2rem 0; }
+h2 { font-size: 1.1rem; margin: 1.4rem 0 0.4rem; border-bottom: 1px solid #8886; }
+h3 { font-size: 1rem; margin: 0.8rem 0 0.2rem; }
+button { font: inherit; padding: 0.55rem 0.9rem; margin: 0.25rem 0.25rem 0.25rem 0; border-radius: 0.5rem; border: 1px solid #8889; }
+button.yes { background: #1a7f37; color: #fff; border-color: #1a7f37; }
+button.no { background: #b42318; color: #fff; border-color: #b42318; }
+input, select { font: inherit; padding: 0.45rem; margin: 0.2rem 0; width: 100%; box-sizing: border-box; }
+input[type=checkbox] { width: auto; margin-right: 0.4rem; }
+label { display: block; margin: 0.4rem 0; }
+.card { border: 1px solid #8886; border-radius: 0.6rem; padding: 0.6rem 0.8rem; margin: 0.5rem 0; }
+.alert { border-color: #b42318; background: #b4231818; }
+.fact { display: flex; justify-content: space-between; gap: 1rem; }
+.fact span:last-child { text-align: right; overflow-wrap: anywhere; }
+.unchecked { border: 1px dashed #b54708; padding: 0.4rem; margin-top: 0.4rem; }
+.unchecked::before { content: "Written by the app, not checked: "; font-weight: 600; }
+.mono { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.big { font-size: 1.3rem; font-weight: 600; letter-spacing: 0.05em; }
+.quiet { opacity: 0.75; font-size: 0.9rem; }
+#message { min-height: 1.4rem; font-weight: 600; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; overflow: auto; }

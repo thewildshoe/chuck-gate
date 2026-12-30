@@ -1,0 +1,27 @@
+# The made-up provider, for the trial with a made-up key only (build step 5).
+# It answers like a provider and charges nothing. It is not installed when
+# server/setup.sh has TRIAL=0. NOT YET RUN ON A SERVER.
+[Unit]
+Description=Made-up provider for trying the Chuck gate (no real provider, key or money)
+Before=chuck-gate.service
+ConditionPathExists=/var/lib/chuck-gate-setup-done
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/chuck-gate/releases/current
+ExecStart=/usr/bin/python3 -s -B -m chuck_gate.fakeprov /etc/chuck-gate/made-up-provider.json
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=100M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+{
+  "request": "/var/lib/chuck-gate/install-request.json",
+  "staging": "/var/lib/chuck-gate/staging",
+  "releases": "/opt/chuck-gate/releases",
+  "result": "/run/chuck-gate-install/result.json",
+  "after_install": [
+    [
+      "/usr/bin/systemctl",
+      "--no-block",
+      "restart",
+      "chuck-gate.service"
+    ]
+  ]
+}

@@ -1,0 +1,36 @@
+# The installer: the only thing that may write the gate's program files.
+# It runs as root, so it runs ONLY the copy of the installer that the setup
+# script put in /opt/chuck-gate/installer, a folder outside the releases that
+# only root can write. No release, approved or not, ever supplies code that
+# root runs. This file too is copied to /etc/systemd/system once, at setup.
+# The installer has no network. NOT YET RUN ON A SERVER.
+[Unit]
+Description=Install an approved release of the Chuck gate
+
+[Service]
+Type=oneshot
+# never left hanging on something the gate's user put in its way
+TimeoutStartSec=120
+User=root
+WorkingDirectory=/opt/chuck-gate/installer
+ExecStart=/usr/bin/python3 -s -B -m chuck_gate.installer /etc/chuck-gate/install.json
+RuntimeDirectory=chuck-gate-install
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/chuck-gate/releases
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
