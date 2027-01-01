@@ -1,5 +1,5 @@
 {
-  "comment": "A made-up provider for the workshop. Prices are millionths of a dollar per million units. Every priced unit is held to its maximum either by a field the gate checks or writes (limits_unit) or by the size of the body (sized_units).",
+  "comment": "A made-up provider for the workshop. Prices are millionths of a dollar per million units. Every priced unit is held to its maximum either by a field the gate checks or writes (limits_unit) or by the size of the body (sized_units). approval_wait says how long a request for the operation waits for the owner: long is a day, short is 15 minutes; here the embedding stands for something that only makes sense at the moment it is asked.",
   "providers": {
     "fakeprov": {
       "host": "api.fake-provider.example",
@@ -17,6 +17,7 @@
     "fakeprov.embed": {
       "provider": "fakeprov",
       "method": "POST",
+      "approval_wait": "short",
       "path": "/v1/embeddings",
       "fields": {
         "model": {
@@ -48,6 +49,7 @@
     "fakeprov.write": {
       "provider": "fakeprov",
       "method": "POST",
+      "approval_wait": "long",
       "path": "/v1/write",
       "fields": {
         "model": {
@@ -87,6 +89,7 @@
     "fakeprov.nested": {
       "provider": "fakeprov",
       "method": "POST",
+      "approval_wait": "long",
       "path": "/v1/nested",
       "fields": {
         "model": {

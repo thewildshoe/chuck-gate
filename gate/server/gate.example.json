@@ -17,6 +17,7 @@
     "port": 443
   },
   "install_result": "/run/chuck-gate-install/result.json",
+  "host_id_file": "/run/chuck-gate-host/id",
   "release_source": {
     "url": "https://RELEASE-ADDRESS/{fingerprint}.tar.gz",
     "headers": {}

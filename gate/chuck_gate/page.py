@@ -14,6 +14,10 @@ import inspect
 import json
 import os
 import secrets
+import datetime
+import re
+import time
+import zoneinfo
 
 from . import webauthn
 from .budgets import is_amount
@@ -37,11 +41,46 @@ RECOVERY_LOCK_SECONDS = 3600
 # before the page asks again, and how far above the gate's own count it may
 # be before spending at that provider stops (until the owner sets another).
 COMPARISON_SECONDS = 7 * 24 * 3600
+# A finished month's final figure is asked for from the second day (UTC) of the
+# next month: on the first, a provider's usage page may still be filling in.
+FINAL_FIGURE_FROM_DAY = 2
+# A standing approval for private data ends, and lets out only so much a day.
+# The owner sets both; these are only the widest values the gate takes.
+STANDING_DAYS_MAX = 366
+STANDING_DAILY_BYTES_MAX = 10 ** 12
 COMPARISON_TOLERANCE_MICRO = 1_000_000
 CLEAR_ALL_MAX = 200
 EPOCH_MAX = 2**53 - 1    # the largest count a browser keeps exactly
 EPOCH_STEP = 10**6       # how far one report from a phone can move the gate's count
 NOTE_MAX = 500
+# Requests that wait for the owner (design, "Changes on 2026-12-31").
+# How long one waits is fixed per operation in the operation list.
+WAIT_SECONDS = {"long": 24 * 3600.0, "short": 900.0}
+# Flood protection: how many of one app may wait at once, and how many times
+# one app may ask in any 24 hours, whatever became of its requests.
+MAX_WAITING_PER_APP = 5
+ASKS_PER_DAY = 20
+ASKS_WINDOW_SECONDS = 24 * 3600.0
+# One reminder per request, this long before its end. A long request's
+# reminder that would fall in the owner's quiet hours rings this long before
+# they begin instead: earlier, never dropped, never at night.
+REMINDER_BEFORE_END = {"long": 2 * 3600.0, "short": 300.0}
+REMINDER_BEFORE_QUIET = 3600.0
+# With quiet hours of at most half a day, the moved reminder of a request
+# that waits a day always comes after the request arrived.
+QUIET_MINUTES_MAX = 12 * 60
+_HHMM = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
+_ZONE = re.compile(r"^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$")
+LOG_LINES_SHOWN = 30
+TEST_RING_GAP_SECONDS = 60.0
+# The laptop's own check whether it can reach the page's door (decision C):
+# a laptop that says it can is logged and rung for at most once a day per app.
+# The page's warning stays this long after the last such report, also when
+# the laptop says "closed" since: its later word does not take it back.
+DOOR_ALERT_GAP_SECONDS = 24 * 3600.0
+DOOR_WARNING_SECONDS = 7 * 24 * 3600.0
+_CODE = re.compile(r"^[a-z0-9_]{1,40}$")
+_HEX = re.compile(r"^[0-9a-f]{8,64}$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS approvers (
@@ -65,6 +104,15 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE TABLE IF NOT EXISTS standing (
     id TEXT PRIMARY KEY, app_id TEXT NOT NULL, operation TEXT NOT NULL,
     max_bytes INTEGER NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS standing_limits (
+    standing_id TEXT PRIMARY KEY, ends REAL NOT NULL, daily_bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS standing_use (
+    standing_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL,
+    PRIMARY KEY (standing_id, day));
+CREATE TABLE IF NOT EXISTS standing_day (
+    app_id TEXT NOT NULL, operation TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL,
+    PRIMARY KEY (app_id, operation, day));
+CREATE TABLE IF NOT EXISTS paused_apps (app_id TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS recovery_codes (
     code_hash TEXT PRIMARY KEY, state TEXT NOT NULL, batch TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS provider_figures (
@@ -73,6 +121,12 @@ CREATE TABLE IF NOT EXISTS provider_figures (
 CREATE TABLE IF NOT EXISTS stopped_providers (
     provider TEXT PRIMARY KEY, why TEXT NOT NULL, at REAL NOT NULL,
     difference INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS request_rings (
+    request_id TEXT PRIMARY KEY, wait TEXT NOT NULL, arrival_rang INTEGER NOT NULL,
+    reminder_rang INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS final_figures (
+    provider TEXT NOT NULL, month TEXT NOT NULL, micro INTEGER NOT NULL,
+    gate_micro INTEGER NOT NULL, at REAL NOT NULL, PRIMARY KEY(provider, month));
 """
 
 
@@ -114,6 +168,7 @@ class Phone:
         self.g = gate
         self._signer = None     # the approver that confirmed the change being made
         gate.db.executescript(SCHEMA)
+        self._move_standing_counts()
         if gate._meta("first_start") is None:
             # A new gate knows nothing. Its only root of trust is the setup
             # code the owner made up when creating the server.
@@ -405,6 +460,29 @@ class Phone:
                 r.always = True
                 raise r from None
 
+    def _move_standing_counts(self):
+        """An earlier release counted a day's amount per standing approval
+        (table standing_use). It is counted per app and operation now, so
+        that cancelling an approval and giving a new one does not start the
+        day again. What was counted so far moves over, once."""
+        g = self.g
+        with g.lock:
+            if not g.db.execute("SELECT 1 FROM standing_use LIMIT 1").fetchone():
+                return
+            g.db.execute("BEGIN IMMEDIATE")     # moved and removed together, or neither
+            try:
+                g.db.execute(
+                    "INSERT INTO standing_day(app_id,operation,day,bytes) "
+                    "SELECT s.app_id, s.operation, u.day, SUM(u.bytes) FROM standing_use u "
+                    "JOIN standing s ON s.id=u.standing_id WHERE true "
+                    "GROUP BY s.app_id, s.operation, u.day "
+                    "ON CONFLICT(app_id,operation,day) DO UPDATE SET bytes=bytes+excluded.bytes")
+                g.db.execute("DELETE FROM standing_use")
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+
     def _setup_allows(self, kind: str):
         """Until both recovery codes are typed back, the only change is to
         ask for new codes (for when the first two were never seen)."""
@@ -446,6 +524,9 @@ class Phone:
             if private is not None and private != bool(row[1]):
                 raise Refused("private_mark_differs")
             g.db.execute("UPDATE apps SET token_hash=NULL WHERE app_id=?", (app_id,))
+            # what the old token asked for does not pass to the new one
+            self.end_waiting("the app's token was replaced", app_id)
+            self._forget_results(app_id)
         g.db.execute("UPDATE pairing SET used=1 WHERE app_id=?", (app_id,))
         code = _new_code(10)
         g.db.execute("INSERT INTO pairing(code_hash,app_id,expires) VALUES(?,?,?)",
@@ -469,10 +550,29 @@ class Phone:
         return {}
 
     def _change_cancel_token(self, app: str) -> dict:
+        """The token stops working, and whatever was asked for with it ends:
+        a request may wait a day, and the owner who cancels a token because
+        the laptop looks taken over, and issues a new one an hour later,
+        must not find the morning's request still on the phone under the
+        app's name."""
         app_id = self._app(app)
         self.g.db.execute("UPDATE apps SET token_hash=NULL WHERE app_id=?", (app_id,))
         self.g.db.execute("UPDATE pairing SET used=1 WHERE app_id=?", (app_id,))
-        return {}
+        ended = self.end_waiting("the app's token was cancelled", app_id)
+        self._forget_results(app_id)
+        return {"ended_waiting": ended}
+
+    def _forget_results(self, app_id: str):
+        """The results held for an app belong to the token that asked. When
+        that token is cancelled or replaced they are wiped, and a request
+        that was asked before (one that is still running, say) never hands
+        its result to a later token: `collect` looks at the mark set here."""
+        g = self.g
+        with g.lock:
+            last = g.db.execute("SELECT COALESCE(MAX(rowid),0) FROM requests").fetchone()[0]
+            g._set_meta("results_after:" + app_id, last)
+            g.db.execute("UPDATE requests SET result=NULL WHERE app_id=? AND result IS NOT NULL",
+                         (app_id,))
 
     def _change_grant(self, app: str, operation: str) -> dict:
         if operation not in self.g.ops.operations:
@@ -491,6 +591,12 @@ class Phone:
             raise Refused("unknown_provider")
         if not acceptable_key(key):
             raise Refused("bad_key")
+        # A new key may belong to another account at the provider, with its
+        # own spending. No paid call until the owner has typed that provider's
+        # figure once more. Marked BEFORE the key is saved: if the gate stops
+        # between the two, the figure is asked for once too often, and never
+        # a new key used without it.
+        self.g._set_meta("figure_needed:" + provider, "after a key change")
         self.g.keys.set(provider, key)
         return {}
 
@@ -514,25 +620,76 @@ class Phone:
         self.g.budgets.clear(ledger_id, actual_micro)
         return {}
 
-    def _change_add_standing_approval(self, app: str, operation: str, max_bytes: int) -> dict:
-        """Private data from this app may go to this one operation, up to this
-        size per call, without a question each time."""
-        op = self.g.ops.operations.get(operation)
+    def _change_add_standing_approval(self, app: str, operation: str, max_bytes: int,
+                                      days: int, daily_bytes: int) -> dict:
+        """Private data from this app may go to this one operation without a
+        question each time: up to this size per call, up to this much in one
+        day, and for this many days from now. All three are the owner's
+        figures and none has a default: "private" and the purpose are only
+        the laptop's word, so what a standing approval can let out is bounded
+        by size and by time, whatever the laptop says.
+
+        There is one per app and operation (an operation is one purpose at
+        one provider): a new one takes the place of the one before. The
+        day's amount is counted per app and operation, so a new approval
+        does not start the day again."""
+        g = self.g
+        op = g.ops.operations.get(operation)
         if op is None:
             raise Refused("unknown_operation")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or \
                 not 1 <= max_bytes <= op.max_bytes:
             raise Refused("bad_amount")
-        sid = new_id()
-        self.g.db.execute("INSERT INTO standing(id,app_id,operation,max_bytes,created) "
-                          "VALUES(?,?,?,?,?)",
-                          (sid, self._app(app), operation, max_bytes, self.g.clock()))
-        return {"standing_id": sid}
+        if isinstance(days, bool) or not isinstance(days, int) or \
+                not 1 <= days <= STANDING_DAYS_MAX:
+            raise Refused("bad_end", longest_days=STANDING_DAYS_MAX)
+        if isinstance(daily_bytes, bool) or not isinstance(daily_bytes, int) or \
+                not max_bytes <= daily_bytes <= STANDING_DAILY_BYTES_MAX:
+            # under the size of one call it could never be used
+            raise Refused("bad_daily_amount")
+        sid, ends, app_id = new_id(), g.clock() + days * 86400.0, self._app(app)
+        with g.lock:
+            before = [r[0] for r in g.db.execute(
+                "SELECT id FROM standing WHERE app_id=? AND operation=? ORDER BY created, rowid",
+                (app_id, operation))]
+            g.db.execute("BEGIN IMMEDIATE")     # the old one out and the new one in, or neither
+            try:
+                for old in before:
+                    g.db.execute("DELETE FROM standing WHERE id=?", (old,))
+                    g.db.execute("DELETE FROM standing_limits WHERE standing_id=?", (old,))
+                g.db.execute("INSERT INTO standing(id,app_id,operation,max_bytes,created) "
+                             "VALUES(?,?,?,?,?)", (sid, app_id, operation, max_bytes, g.clock()))
+                g.db.execute("INSERT INTO standing_limits(standing_id,ends,daily_bytes) "
+                             "VALUES(?,?,?)", (sid, ends, daily_bytes))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        return {"standing_id": sid, "ends": ends, "replaced": before}
 
     def _change_cancel_standing_approval(self, standing_id: str) -> dict:
-        cur = self.g.db.execute("DELETE FROM standing WHERE id=?", (standing_id,))
+        """What the app sent today under it stays counted (table
+        standing_day): an approval given anew on the same day goes on from
+        there."""
+        g = self.g
+        with g.lock:
+            g.db.execute("BEGIN IMMEDIATE")     # the approval and its limits, or neither
+            try:
+                cur = g.db.execute("DELETE FROM standing WHERE id=?", (standing_id,))
+                if cur.rowcount != 1:
+                    raise Refused("unknown_standing_approval")
+                g.db.execute("DELETE FROM standing_limits WHERE standing_id=?", (standing_id,))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        return {}
+
+    def _change_resume_app(self, app: str) -> dict:
+        """Lift a pause. Pausing takes no approver, lifting it does."""
+        cur = self.g.db.execute("DELETE FROM paused_apps WHERE app_id=?", (self._app(app),))
         if cur.rowcount != 1:
-            raise Refused("unknown_standing_approval")
+            raise Refused("app_not_paused")
         return {}
 
     def _change_add_approver(self, registration_id: str, registration: dict) -> dict:
@@ -589,6 +746,14 @@ class Phone:
         if not is_amount(micro):
             raise Refused("bad_amount")
         month = g.budgets.day_month()[1]
+        if self._stopped_for(provider) not in (None, month):
+            # Stopped over a finished month: by its final figure, or by a
+            # weekly figure typed before that month ended. This month's
+            # figure, in line or not, must neither lift that stop nor
+            # replace it: the new month starts at nothing at the provider,
+            # and the difference would never be counted.
+            raise Refused("settle_last_month_first", provider=provider,
+                          month=self._stopped_for(provider))
         if g.budgets.in_review(provider, month):
             # Items "to review" are counted in full, charged or not. Compared
             # like that, they would hide the same amount spent outside the
@@ -596,11 +761,17 @@ class Phone:
             raise Refused("clear_the_review_pile_first", provider=provider)
         mine = g.budgets.provider_month(provider, month)
         difference = micro - mine
+        if g._meta("first_figure:" + provider) is None:
+            # kept once: the next months' first comparisons ask for the final
+            # figure of the month before only if the gate was in use then
+            g._set_meta("first_figure:" + provider, self._first_figure_month(provider) or month)
         g.db.execute(
             "INSERT INTO provider_figures(provider,month,micro,gate_micro,at) VALUES(?,?,?,?,?) "
             "ON CONFLICT(provider) DO UPDATE SET month=excluded.month, micro=excluded.micro, "
             "gate_micro=excluded.gate_micro, at=excluded.at",
             (provider, month, micro, mine, g.clock()))
+        # typed for the key that is in place now
+        g.db.execute("DELETE FROM meta WHERE key=?", ("figure_needed:" + provider,))
         stopped = difference > int(g._meta("comparison_tolerance", COMPARISON_TOLERANCE_MICRO))
         if stopped:
             g.db.execute("INSERT OR REPLACE INTO stopped_providers(provider,why,at,difference) "
@@ -615,6 +786,116 @@ class Phone:
             g.db.execute("DELETE FROM stopped_providers WHERE provider=?", (provider,))
         return {"stopped": stopped, "gate_micro": mine, "difference_micro": difference}
 
+    def _last_month(self) -> str:
+        """The month before the gate's current one, like "2026-12"."""
+        year, month = (int(x) for x in self.g.budgets.day_month()[1].split("-"))
+        return f"{year - 1}-12" if month == 1 else f"{year}-{month - 1:02d}"
+
+    def _stopped_for(self, provider: str) -> str | None:
+        """The month a provider's stop belongs to, or None if it is not
+        stopped: the month of the final figure that stopped it, else the
+        month the weekly figure was typed for."""
+        g = self.g
+        if not g.db.execute("SELECT 1 FROM stopped_providers WHERE provider=?",
+                            (provider,)).fetchone():
+            return None
+        month = g._meta("stop_month:" + provider)
+        if month is None:
+            row = g.db.execute("SELECT month FROM provider_figures WHERE provider=?",
+                               (provider,)).fetchone()
+            month = row[0] if row else g.budgets.day_month()[1]
+        return month
+
+    def _final_figure_month(self, provider: str) -> str:
+        """The finished month whose final figure is the next to type: the
+        month a stop belongs to, as long as that stop stands (so that a
+        mistyped final figure can be typed again, also after another month
+        has ended), else the month before this one."""
+        stopped_for = self._stopped_for(provider)
+        if stopped_for is not None and stopped_for < self.g.budgets.day_month()[1]:
+            return stopped_for
+        return self._last_month()
+
+    def _first_figure_month(self, provider: str) -> str | None:
+        """The month in which the owner first typed this provider's figure:
+        from then on the gate has been spending there."""
+        first = self.g._meta("first_figure:" + provider)
+        if first is None:
+            row = self.g.db.execute("SELECT month FROM provider_figures WHERE provider=?",
+                                    (provider,)).fetchone()
+            first = row[0] if row else None
+        return first
+
+    def _was_in_use(self, provider: str, month: str) -> bool:
+        """Was the gate already spending at this provider in that month?
+        Months are written like "2026-12", so they compare as text."""
+        first = self._first_figure_month(provider)
+        return first is not None and first <= month
+
+    def _change_enter_last_month_figure(self, provider: str, micro: int) -> dict:
+        """The weekly comparison looks at the running month only, so what was
+        spent outside the gate in a month's last days was never compared. In
+        the new month the owner types the provider's FINAL figure for the
+        month before. Higher than the gate's count by more than the
+        tolerance: spending at that provider stops, as in the weekly
+        comparison."""
+        g = self.g
+        if provider not in g.ops.providers:
+            raise Refused("unknown_provider")
+        if not is_amount(micro):
+            raise Refused("bad_amount")
+        month = self._final_figure_month(provider)
+        stopped_for = self._stopped_for(provider)
+        if stopped_for not in (None, month):
+            # stopped over the running month's figure: that is settled first,
+            # so that one stop never hides or replaces another
+            raise Refused("provider_stopped", provider=provider)
+        if month == self._last_month() and \
+                time.gmtime(g.clock()).tm_mday < FINAL_FIGURE_FROM_DAY:
+            # On the first day a provider's usage page may still be filling
+            # in: a figure typed now could be too low, would be taken as in
+            # line, and would never be asked for again.
+            raise Refused("too_early_for_final_figure", provider=provider, month=month,
+                          from_day=FINAL_FIGURE_FROM_DAY)
+        if not self._was_in_use(provider, month):
+            raise Refused("provider_not_in_use_then", provider=provider, month=month)
+        if g.budgets.in_review(provider, month):
+            raise Refused("clear_the_review_pile_first", provider=provider)
+        mine = g.budgets.provider_month(provider, month)
+        difference = micro - mine
+        stopped = difference > int(g._meta("comparison_tolerance", COMPARISON_TOLERANCE_MICRO))
+        with g.lock:
+            g.db.execute("BEGIN IMMEDIATE")     # the figure and what follows from it, or neither
+            try:
+                g.db.execute(
+                    "INSERT INTO final_figures(provider,month,micro,gate_micro,at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(provider,month) DO UPDATE SET "
+                    "micro=excluded.micro, gate_micro=excluded.gate_micro, at=excluded.at",
+                    (provider, month, micro, mine, g.clock()))
+                if stopped:
+                    g.db.execute(
+                        "INSERT OR REPLACE INTO stopped_providers(provider,why,at,difference) "
+                        "VALUES(?,?,?,?)",
+                        (provider, f"its final figure for {month} is higher than the gate's count",
+                         g.clock(), difference))
+                    g._set_meta("stop_month:" + provider, month)
+                elif stopped_for == month:
+                    # The month's final figure, in line: it lifts the stop that
+                    # belongs to this month, whether an earlier final figure
+                    # or a weekly figure of that month had made it.
+                    g.db.execute("DELETE FROM stopped_providers WHERE provider=?", (provider,))
+                    g.db.execute("DELETE FROM meta WHERE key=?", ("stop_month:" + provider,))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        if stopped:
+            g._safe_log("provider_stopped", provider=provider, month=month, provider_micro=micro,
+                        gate_micro=mine, difference_micro=difference)
+            g.ring_doorbell()
+        return {"stopped": stopped, "month": month, "gate_micro": mine,
+                "difference_micro": difference}
+
     def _change_resume_provider(self, provider: str) -> dict:
         """Spend at a stopped provider again. The difference is counted from
         now on, against the total cap, so the budgets start from the truth."""
@@ -624,17 +905,27 @@ class Phone:
                                (provider,)).fetchone()
             if row is None:
                 raise Refused("provider_not_stopped")
-            figure = g.db.execute("SELECT month FROM provider_figures WHERE provider=?",
-                                  (provider,)).fetchone()
-            # The difference belongs to the month the figure was typed for. If
-            # that month is over, it is not put on the new month's count: the
-            # provider's own figure has started again from nothing too.
-            counted = row[0] if figure and figure[0] == g.budgets.day_month()[1] else 0
+            final_month = g._meta("stop_month:" + provider)
+            if final_month is None and \
+                    self._stopped_for(provider) != g.budgets.day_month()[1]:
+                # Stopped by a weekly figure, and that month has ended since.
+                # What the weekly figure showed is not the whole month: the
+                # month's final figure is typed first. In line, it lifts the
+                # stop by itself; higher, the difference it shows is what is
+                # counted here.
+                raise Refused("settle_last_month_first", provider=provider,
+                              month=self._stopped_for(provider))
+            # The difference belongs to the month the figure was typed for. A
+            # difference found in a finished month's FINAL figure is counted
+            # in that month: against the total cap, and not on this month,
+            # where the provider's own figure has started again from nothing.
+            counted = row[0]
             g.db.execute("BEGIN IMMEDIATE")     # counted and lifted together, or neither
             try:
                 if counted:
-                    g.budgets.carry_over(provider, counted)
+                    g.budgets.carry_over(provider, counted, final_month)
                 g.db.execute("DELETE FROM stopped_providers WHERE provider=?", (provider,))
+                g.db.execute("DELETE FROM meta WHERE key=?", ("stop_month:" + provider,))
                 g.db.execute("COMMIT")
             except BaseException:
                 g.db.execute("ROLLBACK")
@@ -658,6 +949,9 @@ class Phone:
             # already charged this month (nothing, for a new key). After a
             # rebuild this is what makes the budgets start from the truth.
             raise Refused("no_provider_figure", provider=provider)
+        if g._meta("figure_needed:" + provider) is not None:
+            # the key was changed since the figure was typed
+            raise Refused("provider_figure_needed_again", provider=provider)
 
     def _providers_in_use(self) -> list[str]:
         """Providers that have a key AND are in the operation list. A key left
@@ -668,12 +962,28 @@ class Phone:
         g, now, out = self.g, self.g.clock(), []
         figures = {r[0]: r[1:] for r in g.db.execute(
             "SELECT provider, month, micro, gate_micro, at FROM provider_figures")}
+        asked_from = time.gmtime(now).tm_mday >= FINAL_FIGURE_FROM_DAY
         for provider in self._providers_in_use():
             f = figures.get(provider)
+            again = g._meta("figure_needed:" + provider) is not None
+            final = None
+            # the finished month whose final figure is typed next: the month
+            # before this one, or the month a standing stop belongs to
+            last = self._final_figure_month(provider)
+            t = g.db.execute("SELECT micro, gate_micro, at FROM final_figures WHERE provider=? "
+                             "AND month=?", (provider, last)).fetchone()
+            if t or self._was_in_use(provider, last):
+                taken = last != self._last_month() or asked_from
+                final = {"month": last, "typed_micro": t[0] if t else None,
+                         "gate_micro_then": t[1] if t else None, "typed_at": t[2] if t else None,
+                         "due": t is None and taken, "taken_now": taken,
+                         "lifts_stop": self._stopped_for(provider) == last}
             out.append({"provider": provider,
                         "typed_micro": f[1] if f else None, "typed_at": f[3] if f else None,
                         "gate_micro_then": f[2] if f else None,
-                        "due": f is None or now - f[3] >= COMPARISON_SECONDS})
+                        "key_changed_since": again and f is not None,
+                        "due": f is None or again or now - f[3] >= COMPARISON_SECONDS,
+                        "last_month": final})
         return out
 
     # after a restore
@@ -697,14 +1007,27 @@ class Phone:
         if used_recovery_code and float(g._meta("recovery_confirmed_at", -1)) < hold["since"]:
             raise Refused("new_recovery_codes_needed")
         with g.lock:
-            g.db.execute("DELETE FROM meta WHERE key='hold'")
+            # Whatever waited for approval ends here, and the app asks again.
+            # After a restore, the copy can hold as "waiting" a request that
+            # was approved and paid for after the copy was made: approved
+            # again, it would run twice. A request can wait a day and the
+            # copies are a day apart, so this is not a rare case.
+            ended = self.end_waiting("the gate was on hold")
             # A new count, so the phone knows its saved place in the log is
             # from before the hold and replaces it. It is higher than any
             # count a phone has shown: a backup from before an earlier resume
             # brings back an old count, and the phone's would still be ahead.
-            g._set_meta("epoch", max(int(g._meta("epoch", 0)),
-                                     int(g._meta("epoch_seen", 0))) + 1)
-        return {}
+            # The hold is lifted and the count raised together, or neither.
+            g.db.execute("BEGIN IMMEDIATE")
+            try:
+                g._set_meta("epoch", max(int(g._meta("epoch", 0)),
+                                         int(g._meta("epoch_seen", 0))) + 1)
+                g.db.execute("DELETE FROM meta WHERE key='hold'")
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        return {"ended_waiting": ended}
 
     # updates
 
@@ -717,7 +1040,10 @@ class Phone:
     # the doorbell
 
     def _change_add_doorbell(self, endpoint: str) -> dict:
-        return self.g.push.add(endpoint)
+        out = self.g.push.add(endpoint)
+        # rings once, so the owner sees at once whether it arrives
+        self.g.ring_doorbell()
+        return out
 
     def _change_remove_doorbell(self, doorbell_id: str) -> dict:
         return self.g.push.remove(doorbell_id)
@@ -788,20 +1114,134 @@ class Phone:
             # the weekly comparison is due: one doorbell per week
             # the weekly comparison is due: one doorbell per week, and one
             # more when another provider becomes due later in that week
-            due = sorted(c["provider"] for c in self._comparison() if c["due"])
+            due = sorted([c["provider"] for c in self._comparison() if c["due"]] +
+                         [c["provider"] + ":" + c["last_month"]["month"] for c in self._comparison()
+                          if c.get("last_month") and c["last_month"]["due"]])
             rang = f"{int(now // COMPARISON_SECONDS)}:{','.join(due)}"
             if self.ready and due and g._meta("comparison_rang") != rang:
                 g._set_meta("comparison_rang", rang)
+                ring = True
+            if self.ring_for_waiting():
+                ring = True
+            # a laptop said in the quiet hours that it reaches the page: the
+            # ring that waited for the morning
+            if g._meta("door_ring_owed") is not None and not self.quiet_at(now):
+                g.db.execute("DELETE FROM meta WHERE key='door_ring_owed'")
                 ring = True
         if ring:
             g.ring_doorbell()
 
     # ---- requests that wait for approval ----------------------------------
 
-    def standing_covers(self, app: dict, op, size: int) -> bool:
-        return self.g.db.execute(
-            "SELECT 1 FROM standing WHERE app_id=? AND operation=? AND max_bytes>=?",
-            (app["app_id"], op.name, size)).fetchone() is not None
+    def standing_for(self, app: dict, op, size: int) -> tuple[str | None, str]:
+        """Which standing approval lets this private request through, if any:
+        its id, or None and the reason for the page. One covers a request
+        only if it has an end that has not come, the request is not larger
+        than its size for one call, and today's amount still has room for it.
+        Today's amount is what the app sent to this operation today under
+        ANY standing approval, also one cancelled since. One without an end
+        and a daily amount (made by an earlier release) covers nothing."""
+        g = self.g
+        day, why = g.budgets.day_month()[0], "private data, and no standing approval covers it"
+        with g.lock:
+            rows = g.db.execute(
+                "SELECT s.id, s.max_bytes, l.ends, l.daily_bytes, COALESCE(u.bytes, 0) "
+                "FROM standing s LEFT JOIN standing_limits l ON l.standing_id=s.id "
+                "LEFT JOIN standing_day u ON u.app_id=s.app_id AND u.operation=s.operation "
+                "AND u.day=? WHERE s.app_id=? AND s.operation=? ORDER BY s.created, s.rowid",
+                (day, app["app_id"], op.name)).fetchall()
+        for sid, max_bytes, ends, daily_bytes, used in rows:
+            if ends is None or daily_bytes is None or max_bytes < size:
+                continue
+            if g.clock() >= ends:
+                why = "private data, and the standing approval for it has ended"
+            elif used + size > daily_bytes:
+                why = "private data, and the standing approval's amount for today is used up"
+            else:
+                return sid, ""
+        return None, why
+
+    def count_standing(self, standing_id: str, size: int) -> tuple[str, str, str]:
+        """Called when a request is about to be sent under a standing
+        approval. Looked at again here, with the lock held, so that calls
+        sent at the same moment cannot pass the day's amount together.
+        Returns where it was counted (app, operation and day): if nothing is
+        sent after all, the amount is given back there and nowhere else."""
+        g = self.g
+        with g.lock:
+            day = g.budgets.day_month()[0]
+            row = g.db.execute(
+                "SELECT l.ends, l.daily_bytes, COALESCE(u.bytes, 0), s.app_id, s.operation "
+                "FROM standing s JOIN standing_limits l ON l.standing_id=s.id "
+                "LEFT JOIN standing_day u ON u.app_id=s.app_id AND u.operation=s.operation "
+                "AND u.day=? WHERE s.id=?", (day, standing_id)).fetchone()
+            if row is None or g.clock() >= row[0] or row[2] + size > row[1]:
+                raise Refused("standing_approval_no_longer_covers")
+            g.db.execute("INSERT INTO standing_day(app_id,operation,day,bytes) VALUES(?,?,?,?) "
+                         "ON CONFLICT(app_id,operation,day) DO UPDATE SET "
+                         "bytes=bytes+excluded.bytes", (row[3], row[4], day, size))
+            # Earlier days are no longer needed. Only earlier ones: if the
+            # clock ever stepped back over midnight, the later day's count
+            # stays for when that day comes again.
+            g.db.execute("DELETE FROM standing_day WHERE app_id=? AND operation=? AND day<?",
+                         (row[3], row[4], day))
+            return row[3], row[4], day
+
+    def uncount_standing(self, counted: tuple[str, str, str], size: int):
+        """Nothing was sent after all: the amount is given back, where it was
+        counted. If midnight has passed since, today's count is not touched:
+        the call was never part of today (review of 2026-12-31, part two,
+        N2). It is given back also when the approval was cancelled or
+        replaced meanwhile: the count belongs to the app and the operation."""
+        g = self.g
+        with g.lock:
+            g.db.execute("UPDATE standing_day SET bytes=MAX(bytes-?, 0) WHERE app_id=? "
+                         "AND operation=? AND day=?", (size,) + tuple(counted))
+
+    # ---- pausing one app --------------------------------------------------
+
+    def app_may_call(self, app: dict):
+        if self.g.db.execute("SELECT 1 FROM paused_apps WHERE app_id=?",
+                             (app["app_id"],)).fetchone():
+            raise Refused("app_paused")
+
+    @page_request
+    def pause_app(self, app):
+        """Stop one app, from the page, without the approver: like "deny",
+        this can only stop things. Its paid calls are refused and whatever of
+        it waits is denied. Only the approver lifts the pause."""
+        g = self.g
+        with g.lock:
+            app_id = self._app(app if isinstance(app, str) else "")
+            waiting = [r[0] for r in g.db.execute(
+                "SELECT id FROM requests WHERE app_id=? AND state='waiting'", (app_id,))]
+            if not g.db.execute("SELECT 1 FROM paused_apps WHERE app_id=?",
+                                (app_id,)).fetchone():
+                g.must_log("app_paused", app=app_id, app_name=app, denied=len(waiting))
+                g.db.execute("INSERT INTO paused_apps(app_id, at) VALUES(?,?)",
+                             (app_id, g.clock()))
+            # Pressed again on a paused app: no second line in the log, but
+            # whatever still waits is denied (nothing new can come to wait
+            # while it is paused; this is for a request left from before).
+            for rid in waiting:
+                g.db.execute("UPDATE requests SET state='denied' WHERE id=? AND state='waiting'",
+                             (rid,))
+                g._safe_log("approval_denied", request_id=rid, why="the app was paused")
+        return {"paused": True, "denied": len(waiting)}
+
+    def end_waiting(self, why: str, app_id: str | None = None) -> int:
+        """End whatever waits for approval, of one app or of all. The app
+        asks again. Each ended request gets its line in the log."""
+        g = self.g
+        with g.lock:
+            rows = g.db.execute(
+                "SELECT id, app_id FROM requests WHERE state='waiting' AND (? IS NULL OR app_id=?)",
+                (app_id, app_id)).fetchall()
+            for rid, owner in rows:
+                g.db.execute("UPDATE requests SET state='expired' WHERE id=?", (rid,))
+                g.refuse("page", "approval_expired", _always=True, request_id=rid, app=owner,
+                         why=why)
+        return len(rows)
 
     def expire_waiting(self):
         g = self.g
@@ -814,37 +1254,171 @@ class Phone:
 
     def create_waiting(self, app: dict, op, data: bytes, model: str, worst: int,
                        reasons: list[str], note: str) -> dict:
-        """Store the exact request. If it is approved, this stored copy runs."""
+        """Store the exact request. If it is approved, this stored copy runs.
+
+        Up to MAX_WAITING_PER_APP of one app wait at a time, never the same
+        request twice, and one app asks at most ASKS_PER_DAY times a day. A
+        refused ask is not stored and does not ring. It is told which of the
+        app's OWN requests wait and until when, so that the app can wait
+        instead of asking again (found at the server trial: with the code
+        alone, a refused ask looked like a doorbell that did not ring)."""
         g = self.g
         self.expire_waiting()
         if not g.disk_ok():
             raise Refused("disk_low")
+        now = g.clock()
         with g.lock:
-            row = g.db.execute("SELECT id FROM requests WHERE app_id=? AND state='waiting'",
-                               (app["app_id"],)).fetchone()
-            if row is not None:
-                # one waiting request per app; the page shows how many were refused
+            # Looked at again here, with the lock held: an ask that passed the
+            # pause check a moment before the owner pressed "pause" must not
+            # come to wait, and ring, after it.
+            self.app_may_call(app)
+            waiting = g.db.execute(
+                "SELECT id, expires, operation, body_hash FROM requests WHERE app_id=? "
+                "AND state='waiting' ORDER BY created, rowid", (app["app_id"],)).fetchall()
+            same = [w for w in waiting if w[2] == op.name and w[3] == sha256_hex(data)]
+            if same or len(waiting) >= MAX_WAITING_PER_APP:
+                counted = same[0] if same else waiting[0]
                 g.db.execute("UPDATE requests SET refused_while_waiting="
-                             "refused_while_waiting+1 WHERE id=?", (row[0],))
-                raise Refused("already_waiting", waiting=row[0])
+                             "refused_while_waiting+1 WHERE id=?", (counted[0],))
+                if same:
+                    r = Refused("already_waiting", waiting=same[0][0])
+                    r.answer = {"waiting_request_id": same[0][0], "waiting_expires": same[0][1],
+                                "same_request": True}
+                else:
+                    r = Refused("too_many_waiting", waiting=len(waiting))
+                    r.answer = {"waiting": [{"request_id": w[0], "expires": w[1]}
+                                            for w in waiting]}
+                raise r
+            asked = [row[0] for row in g.db.execute(
+                "SELECT created FROM requests WHERE app_id=? AND created>? ORDER BY created",
+                (app["app_id"], now - ASKS_WINDOW_SECONDS))]
+            if len(asked) >= ASKS_PER_DAY:
+                r = Refused("asked_too_often", asked=len(asked))
+                # when the oldest that still counts is a day old
+                r.answer = {"again_at": asked[len(asked) - ASKS_PER_DAY] + ASKS_WINDOW_SECONDS}
+                raise r
             rid = new_id()
+            wait = op.approval_wait
             try:
                 body_hash = g.log.store_body(data)
                 seq = g.write_log("approval_requested", request_id=rid, app=app["app_id"],
                                   app_name=app["name"], operation=op.name, model=model,
                                   body=body_hash, bytes=len(data), worst_micro=worst,
-                                  reasons=reasons)
+                                  reasons=reasons, wait=wait)
             except LogUnavailable:
                 raise Refused("log_unavailable") from None
-            expires = g.clock() + g.approval_seconds
-            g.db.execute(
-                "INSERT INTO requests(id,app_id,operation,model,body,body_hash,worst,reasons,"
-                "note,created,expires,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,'waiting')",
-                (rid, app["app_id"], op.name, model, data, body_hash, worst,
-                 json.dumps(reasons), note, g.clock(), expires))
-        g.ring_doorbell()
+            expires = now + WAIT_SECONDS[wait]
+            # A long request that arrives in the quiet hours does not ring now:
+            # the phone rings once when they end (see ring_for_waiting).
+            rings_now = not (wait == "long" and self.quiet_at(now))
+            g.db.execute("BEGIN IMMEDIATE")     # the request and its rings: both or neither
+            try:
+                g.db.execute(
+                    "INSERT INTO requests(id,app_id,operation,model,body,body_hash,worst,"
+                    "reasons,note,created,expires,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,'waiting')",
+                    (rid, app["app_id"], op.name, model, data, body_hash, worst,
+                     json.dumps(reasons), note, now, expires))
+                g.db.execute("INSERT INTO request_rings(request_id,wait,arrival_rang,"
+                             "reminder_rang) VALUES(?,?,?,0)", (rid, wait, int(rings_now)))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        if rings_now:
+            g.ring_doorbell()
         return {"ok": True, "waiting": True, "request_id": rid, "expires": expires,
-                "log_seq": seq}
+                "wait": wait, "log_seq": seq}
+
+    # ---- when the phone rings for what waits --------------------------------
+
+    def quiet_hours(self) -> dict | None:
+        raw = self.g._meta("quiet_hours")
+        return json.loads(raw) if raw else None
+
+    def quiet_at(self, t: float) -> bool:
+        """Is this moment inside the owner's quiet hours? If they cannot be
+        worked out (the server's time zone table is gone), it is not: the
+        gate rings rather than stay silent."""
+        quiet = self.quiet_hours()
+        if quiet is None:
+            return False
+        try:
+            local = datetime.datetime.fromtimestamp(t, zoneinfo.ZoneInfo(quiet["zone"]))
+        except Exception:
+            return False
+        minute = local.hour * 60 + local.minute
+        start, end = (int(v[:2]) * 60 + int(v[3:]) for v in (quiet["start"], quiet["end"]))
+        return start <= minute < end if start < end else minute >= start or minute < end
+
+    def reminder_at(self, wait: str, expires: float) -> float:
+        """When the one reminder of a waiting request rings."""
+        t = expires - REMINDER_BEFORE_END[wait]
+        if wait != "long" or not self.quiet_at(t):
+            return t
+        quiet = self.quiet_hours()
+        local = datetime.datetime.fromtimestamp(t, zoneinfo.ZoneInfo(quiet["zone"]))
+        # the beginning of the quiet hours that hold this moment
+        begin = local.replace(hour=int(quiet["start"][:2]), minute=int(quiet["start"][3:]),
+                              second=0, microsecond=0)
+        if begin > local:
+            begin -= datetime.timedelta(days=1)
+        return begin.timestamp() - REMINDER_BEFORE_QUIET
+
+    def ring_for_waiting(self) -> bool:
+        """From the gate's tick. True if the phone is to ring now: once for
+        long requests that arrived silently in the quiet hours, as soon as
+        those are over, and once per request for its reminder. A long request
+        never makes the phone ring inside the quiet hours."""
+        g, now, ring = self.g, self.g.clock(), False
+        quiet_now = self.quiet_at(now)
+        g.db.execute("DELETE FROM request_rings WHERE request_id NOT IN "
+                     "(SELECT id FROM requests WHERE state='waiting')")
+        for rid, expires, wait, arrival_rang, reminder_rang in g.db.execute(
+                "SELECT r.id, r.expires, q.wait, q.arrival_rang, q.reminder_rang FROM requests r "
+                "JOIN request_rings q ON q.request_id=r.id WHERE r.state='waiting' "
+                "AND r.expires>=? ORDER BY r.created, r.rowid", (now,)).fetchall():
+            if wait == "long" and quiet_now:
+                continue
+            due = not reminder_rang and now >= self.reminder_at(wait, expires)
+            if not arrival_rang or due:
+                # a reminder that is due also stands for an arrival never rung
+                g.db.execute("UPDATE request_rings SET arrival_rang=1, reminder_rang=? "
+                             "WHERE request_id=?", (int(bool(reminder_rang or due)), rid))
+                ring = True
+        return ring
+
+    def _change_set_quiet_hours(self, start: str, end: str, time_zone: str) -> dict:
+        """The hours in which a long request does not ring, in the owner's
+        own time. They are a setting, not part of the program, which is
+        public: nothing in it says where the owner lives."""
+        if not all(isinstance(v, str) for v in (start, end, time_zone)) \
+                or not _HHMM.match(start) or not _HHMM.match(end) \
+                or not _ZONE.match(time_zone) or len(time_zone) > 64:
+            raise Refused("bad_change")
+        a, b = (int(v[:2]) * 60 + int(v[3:]) for v in (start, end))
+        if not 0 < (b - a) % 1440 <= QUIET_MINUTES_MAX:
+            raise Refused("quiet_hours_too_long")
+        try:
+            zoneinfo.ZoneInfo(time_zone)
+        except Exception:
+            raise Refused("unknown_time_zone") from None
+        self.g._set_meta("quiet_hours", json.dumps(
+            {"start": start, "end": end, "zone": time_zone}))
+        return {}
+
+    def _change_no_quiet_hours(self) -> dict:
+        self.g.db.execute("DELETE FROM meta WHERE key='quiet_hours'")
+        return {}
+
+    def _change_ring_once(self) -> dict:
+        """A test ring, asked for with the approver, at most once a minute."""
+        g, now = self.g, self.g.clock()
+        last = float(g._meta("test_ring_at", 0))
+        if 0 <= now - last < TEST_RING_GAP_SECONDS:
+            raise Refused("rang_just_now")
+        g._set_meta("test_ring_at", now)
+        g.ring_doorbell()
+        return {}
 
     def _request_fingerprint(self, request_id) -> str:
         """Worked out from the request as it is stored at this moment,
@@ -866,11 +1440,16 @@ class Phone:
         self.expire_waiting()
         out = []
         with g.lock:
+            rows = g.db.execute(
+                "SELECT r.id, r.app_id, r.operation, r.model, r.body, r.body_hash, r.worst, "
+                "r.reasons, r.note, r.expires, r.refused_while_waiting, r.created, q.wait "
+                "FROM requests r LEFT JOIN request_rings q ON q.request_id=r.id "
+                "WHERE r.state='waiting' ORDER BY r.created, r.rowid").fetchall()
+            together: dict = {}
+            for row in rows:
+                together[row[1]] = together.get(row[1], 0) + row[6]
             for (rid, app_id, operation, model, body, body_hash, worst, reasons, note,
-                 expires, refused) in g.db.execute(
-                    "SELECT id, app_id, operation, model, body, body_hash, worst, reasons, note,"
-                    " expires, refused_while_waiting FROM requests WHERE state='waiting' "
-                    "ORDER BY created"):
+                 expires, refused, created, wait) in rows:
                 op = g.ops.operations.get(operation)
                 name, private = g.db.execute("SELECT name, private FROM apps WHERE app_id=?",
                                              (app_id,)).fetchone()
@@ -887,6 +1466,11 @@ class Phone:
                     "provider": op.provider.name if op else None,
                     "destination": op.url if op else None,
                     "model": model, "worst_case_micro": worst, "budget_left_micro": left,
+                    # Nothing is set aside while a request waits. It is counted
+                    # when it runs, and only if it then fits what is left.
+                    "fits_now": left is not None and worst <= left,
+                    "app_waiting_worst_case_micro": together[app_id],
+                    "wait": wait or "short", "asked": created,
                     "expires": expires, "bytes": len(body), "fingerprint": body_hash,
                     "why": json.loads(reasons), "refused_while_waiting": refused,
                     "written_by_the_app_not_checked": note,
@@ -895,10 +1479,21 @@ class Phone:
 
     @page_request
     def view_content(self, request_id):
-        row = self.g.db.execute("SELECT body FROM requests WHERE id=?", (request_id,)).fetchone()
-        if row is None:
-            raise Refused("unknown_request")
+        """The content of a request that waits now, and of no other. This
+        takes no approver, and the rows of past requests are never deleted:
+        without this limit, whoever reaches the page's door could read by
+        its number everything that was ever asked."""
+        self.expire_waiting()
+        with self.g.lock:
+            self._waiting_row(request_id)
+            row = self.g.db.execute("SELECT body FROM requests WHERE id=?",
+                                    (request_id,)).fetchone()
         return {"content": bytes(row[0]).decode("utf-8", "replace")}
+
+    def _provider_of_waiting_may_be_used(self, row):
+        op = self.g.ops.operations.get(row[2])
+        if op is not None:      # an operation that is gone is refused when the request runs
+            self.provider_may_be_used(op.provider.name)
 
     def _waiting_row(self, request_id):
         row = self.g.db.execute(
@@ -915,7 +1510,7 @@ class Phone:
         self.expire_waiting()
         g.must_serve()
         with g.lock:
-            self._waiting_row(request_id)
+            self._provider_of_waiting_may_be_used(self._waiting_row(request_id))
             challenge = self._new_challenge(f"approval:{request_id}", "approval", request_id,
                                             self._request_fingerprint(request_id),
                                             seconds=g.approval_seconds)
@@ -935,18 +1530,21 @@ class Phone:
         """Check the approver's answer, then run the stored request, once."""
         g = self.g
         self.expire_waiting()
-        g.must_serve()      # on hold, the request keeps waiting
+        g.must_serve()      # on hold nothing is approved (and what waited has ended)
         with g.lock:
             approver = self._check_approver(
                 f"approval:{request_id}",
                 f"approval|{request_id}|{self._request_fingerprint(request_id)}", answer)
+            # a provider that cannot be used now leaves the request waiting,
+            # as a hold does: an approval must not use it up for nothing
+            self._provider_of_waiting_may_be_used(self._waiting_row(request_id))
             # from "waiting" to "running" happens once, whoever asks
             cur = g.db.execute("UPDATE requests SET state='running' WHERE id=? AND "
                                "state='waiting' AND expires>=?", (request_id, g.clock()))
             if cur.rowcount != 1:
                 raise Refused("not_waiting")
-            app_id, operation, body, body_hash = g.db.execute(
-                "SELECT app_id, operation, body, body_hash FROM requests WHERE id=?",
+            app_id, operation, body, body_hash, shown_worst = g.db.execute(
+                "SELECT app_id, operation, body, body_hash, worst FROM requests WHERE id=?",
                 (request_id,)).fetchone()
         try:
             try:
@@ -963,6 +1561,11 @@ class Phone:
             if sha256_hex(data) != body_hash:
                 # what is about to be sent is not, byte for byte, what was approved
                 raise Refused("request_changed")
+            if worst != shown_worst:
+                # A request may wait a day, and an update in between may have
+                # changed a price or a maximum. The owner approved the amount
+                # the page showed: another amount is asked for anew.
+                raise Refused("rules_changed", shown_micro=shown_worst, now_micro=worst)
             result = g.run_call("page", app, op, data, model, limits, worst,
                                 over_per_call_ok=True, request_id=request_id)
         # The approver has answered by now, so these lines cannot be multiplied
@@ -977,18 +1580,120 @@ class Phone:
         return {"ran": bool(result.get("ok")), "error": result.get("error"),
                 "cost_micro": result.get("cost_micro")}
 
+    @page_request
+    def view_log(self):
+        """The last lines of the log, for the page: when, what happened, and a
+        few facts. Never the content of a request. A program on the laptop
+        chooses some of the words in a refusal's line (the name of an
+        operation that does not exist, for one), so a word is shown only if
+        the gate knows it: one of its own codes, an operation or provider of
+        its list, an app the owner named, a number the gate made."""
+        g = self.g
+        with g.lock:
+            lines = g.log.last_lines(LOG_LINES_SHOWN)
+            apps = {r[0] for r in g.db.execute("SELECT name FROM apps")}
+        known = {"door": ("laptop", "page"), "app_name": apps,
+                 "operation": g.ops.operations, "provider": g.ops.providers,
+                 "change": self.change_kinds(), "wait": WAIT_SECONDS}
+        shown = []
+        for line in lines:
+            data, facts = line.get("data") or {}, {}
+            for name, value in data.items():
+                if name in known:
+                    ok = isinstance(value, str) and value in known[name]
+                elif name in ("error", "what"):
+                    # the gate's own codes ("what" says which alert it was)
+                    ok = isinstance(value, str) and bool(_CODE.match(value))
+                elif name in ("request_id", "fingerprint"):
+                    ok = isinstance(value, str) and bool(_HEX.match(value))
+                else:
+                    ok = name in ("worst_micro", "cost_micro", "bytes") and type(value) is int
+                if ok:
+                    facts[name] = value
+            kind = line.get("kind")
+            shown.append({"seq": line.get("seq"), "at": line.get("ts"),
+                          "kind": kind if isinstance(kind, str) and _CODE.match(kind) else "?",
+                          "facts": facts})
+        return {"lines": shown, "of": g.log.seq}
+
+    def laptop_door_report(self, app: dict, reached) -> dict:
+        """The laptop's client tried to open a connection to the page's door
+        and says how it went. The network's rules should refuse it: the page
+        is for the phone. A laptop that gets through is told to the owner.
+
+        This rests on the laptop's own word. A program there that wants to
+        hide an open door can say "closed", so the owner's look at the
+        network's rules stays. What it catches is the honest mistake: a rule
+        changed, a tag lost, a laptop joined the wrong way.
+
+        It is also a ring the laptop can cause without the owner's doing.
+        So it rings at most once a day per app, never for an app the owner
+        has paused, and in the quiet hours it waits for the morning. The
+        log line and the page's warning are there in every case."""
+        if type(reached) is not bool:
+            raise Refused("bad_request")
+        g, now = self.g, self.g.clock()
+        key = "page_door:" + app["app_id"]
+        ring = False
+        with g.lock:
+            before = json.loads(g._meta(key) or "{}")
+            alerted = before.get("alerted")
+            tell = reached and (alerted is None or not 0 <= now - alerted < DOOR_ALERT_GAP_SECONDS)
+            # when it last said "reached" (a report stored by an earlier
+            # release has only the latest answer)
+            last = now if reached else before.get(
+                "last_reached", before.get("at") if before.get("reached") else None)
+            g._set_meta(key, json.dumps({"at": now, "reached": reached,
+                                         "alerted": now if tell else alerted,
+                                         "last_reached": last}))
+            if tell:
+                g._safe_log("alert", what="laptop_reaches_page", app=app["app_id"],
+                            app_name=app["name"])
+                paused = g.db.execute("SELECT 1 FROM paused_apps WHERE app_id=?",
+                                      (app["app_id"],)).fetchone()
+                if paused:
+                    pass                    # the owner has stopped this app: it rings nothing
+                elif self.quiet_at(now):
+                    g._set_meta("door_ring_owed", now)      # rung when the quiet hours end
+                else:
+                    ring = True
+        if ring:
+            g.ring_doorbell()
+        return {"ok": True}
+
+    def _laptop_door_reports(self) -> list[dict]:
+        g, out, now = self.g, [], self.g.clock()
+        for app_id, name in g.db.execute("SELECT app_id, name FROM apps WHERE token_hash "
+                                         "IS NOT NULL ORDER BY name").fetchall():
+            report = json.loads(g._meta("page_door:" + app_id) or "null") or {}
+            last = report.get("last_reached",
+                              report.get("at") if report.get("reached") else None)
+            out.append({"app": name, "at": report.get("at"), "reached": report.get("reached"),
+                        "last_reached": last,
+                        "warn": last is not None and now - last < DOOR_WARNING_SECONDS})
+        return out
+
     def collect(self, app: dict, request_id) -> dict:
         """For the laptop's door: the state of the app's own request, and the
         held result once it has run."""
         self.expire_waiting()
-        row = self.g.db.execute("SELECT state, result FROM requests WHERE id=? AND app_id=?",
-                                (request_id if isinstance(request_id, str) else "",
-                                 app["app_id"])).fetchone()
+        g = self.g
+        row = g.db.execute("SELECT state, result, rowid FROM requests WHERE id=? AND app_id=?",
+                           (request_id if isinstance(request_id, str) else "",
+                            app["app_id"])).fetchone()
         if row is None:
             raise Refused("unknown_request")
         out = {"ok": True, "state": row[0]}
-        if row[1] is not None:
+        if row[1] is None:
+            return out
+        if g.db.execute("SELECT 1 FROM paused_apps WHERE app_id=?", (app["app_id"],)).fetchone():
+            # a paused app is told how its request ended, and is handed
+            # nothing: the result is kept until the owner lifts the pause
+            out["result_withheld"] = "app_paused"
+        elif row[2] > int(g._meta("results_after:" + app["app_id"], 0)):
             out["result"] = json.loads(row[1])
+        # else: asked with a token that has since been cancelled or replaced.
+        # The state is told, the result is not (see _forget_results).
         return out
 
     # ---- reading ----------------------------------------------------------
@@ -1018,11 +1723,17 @@ class Phone:
             day = 86400
             return {
                 "setup": g._meta("setup_state"),
+                # until when the setup code works (an hour from the gate's first
+                # start): found at the trial, where the hour passed unseen
+                "setup_code_ends": float(g._meta("first_start")) + SETUP_SECONDS
+                    if g._meta("setup_state") == "await_approver" else None,
                 "on_hold": g.hold(),
+                "server_not_known": g.host_not_known,
                 "test_mode_made_up_provider": g.test_mode,
                 "release": g.updates.status(),
                 "stopped_providers": [
-                    {"provider": r[0], "why": r[1], "difference_micro": r[2]}
+                    {"provider": r[0], "why": r[1], "difference_micro": r[2],
+                     "month": g._meta("stop_month:" + r[0])}
                     for r in g.db.execute(
                         "SELECT provider, why, difference FROM stopped_providers "
                         "ORDER BY at")],
@@ -1035,6 +1746,13 @@ class Phone:
                 "certificate_days_left": None if cert.get("ends") is None else
                     int((cert["ends"] - now) // day),
                 "doorbells": g.push.listed(),
+                "laptop_checks_of_this_page": self._laptop_door_reports(),
+                "quiet_hours": self.quiet_hours(),
+                "quiet_now": self.quiet_at(now),
+                "waiting_limits": {"per_app": MAX_WAITING_PER_APP, "asks_a_day": ASKS_PER_DAY,
+                                   "long_seconds": WAIT_SECONDS["long"],
+                                   "short_seconds": WAIT_SECONDS["short"]},
+                "rings": g.push.recent(),
                 "day_resets_at": (int(now // day) + 1) * day,
                 "now": now,
                 "log_epoch": int(g._meta("epoch", 0)),
@@ -1059,16 +1777,25 @@ class Phone:
                     "SELECT cred_id, source, active_from, backup_eligible, backed_up, wait_until "
                     "FROM approvers ORDER BY added")],
                 "standing_approvals": [
-                    {"id": r[0], "app": r[1], "operation": r[2], "max_bytes": r[3]}
+                    {"id": r[0], "app": r[1], "operation": r[2], "max_bytes": r[3],
+                     "ends": r[4], "daily_bytes": r[5], "used_today": r[6],
+                     "covers_now": r[4] is not None and now < r[4]}
                     for r in g.db.execute(
-                        "SELECT s.id, a.name, s.operation, s.max_bytes FROM standing s "
-                        "JOIN apps a ON a.app_id=s.app_id ORDER BY s.created")],
+                        "SELECT s.id, a.name, s.operation, s.max_bytes, l.ends, l.daily_bytes, "
+                        "COALESCE(u.bytes, 0) FROM standing s "
+                        "JOIN apps a ON a.app_id=s.app_id "
+                        "LEFT JOIN standing_limits l ON l.standing_id=s.id "
+                        "LEFT JOIN standing_day u ON u.app_id=s.app_id "
+                        "AND u.operation=s.operation AND u.day=? "
+                        "ORDER BY s.created", (g.budgets.day_month()[0],))],
                 "apps": [{"app": r[0], "private": bool(r[1]), "has_token": r[2] is not None,
+                          "paused_since": r[4],
                           "operations": [o[0] for o in g.db.execute(
                               "SELECT operation FROM grants WHERE app_id=? ORDER BY operation",
                               (r[3],))]}
                          for r in g.db.execute(
-                             "SELECT name, private, token_hash, app_id FROM apps ORDER BY name")],
+                             "SELECT a.name, a.private, a.token_hash, a.app_id, p.at FROM apps a "
+                             "LEFT JOIN paused_apps p ON p.app_id=a.app_id ORDER BY a.name")],
                 "keys_entered_for": g.keys.providers_with_key(),
                 "providers": sorted(g.ops.providers),
                 "recovery_codes_left": g.db.execute(

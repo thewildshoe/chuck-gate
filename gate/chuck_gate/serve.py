@@ -27,12 +27,15 @@ Every setting comes from the one file named on the command line:
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import signal
+import socket
 import ssl
 import sys
 import threading
+import time
 
 from .core import Gate
 from .http_laptop import make_laptop_server
@@ -86,7 +89,7 @@ def build(cfg: dict, program_dir: str = PROGRAM_DIR):
             tuple(check["dial"]) if check.get("dial") else None)) if check else None,
         push_transport=Transport(max_answer_bytes=100_000),
         doorbell_contact=cfg.get("doorbell_contact"),
-        test_mode=transport.test_mode)
+        test_mode=transport.test_mode, host_id_file=cfg.get("host_id_file"))
     # Only now, with the gate built and the code's hash in its state: a start
     # that failed before this point finds the code again at the next try.
     code_file = cfg.get("setup_code_file")
@@ -97,6 +100,74 @@ def build(cfg: dict, program_dir: str = PROGRAM_DIR):
     return gate, page, laptop
 
 
+READY_SECONDS = 30
+
+
+def own_page_answers(cfg: dict, seconds: float = READY_SECONDS, sleep=time.sleep,
+                     door=None) -> bool:
+    """Does the gate's own page answer, asked the way the private network's
+    program asks it? This is what "the gate has started" means.
+
+    The page's door serves a fixed number of callers at once, and whoever
+    reaches it can fill those places by opening connections and sending
+    nothing. The gate's own question must not wait behind them, or a
+    stranger could make a good release count as "did not start" and have it
+    put back. So the gate tells its door, just before it connects, from
+    which address and port its own question will come; that one caller is
+    served beside the others. Nobody else can come from that port while the
+    gate's own connection holds it."""
+    host, port = cfg["page_listen"]
+    name = cfg["page_origin"][len("https://"):]
+    end = time.monotonic() + seconds
+    while True:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,
+                                 socket.SOCK_STREAM)
+            sock.settimeout(5)
+            sock.bind(("", 0))                  # any free port: now it is known
+            if door is not None:
+                door.own_caller_port = sock.getsockname()[1]
+            sock.connect((host, port))
+            if cfg.get("page_tls"):
+                # the gate asks itself: this is about being up, not about who answers
+                sock = ssl._create_unverified_context().wrap_socket(sock, server_hostname=name)
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.sock = sock
+            conn.request("GET", "/", headers={"Host": name})
+            answer = conn.getresponse()
+            answer.read()
+            if answer.status == 200:
+                return True
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            if door is not None:
+                door.own_caller_port = None
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if time.monotonic() >= end:
+            return False
+        sleep(0.5)
+
+
+def tell_the_system_ready(environ=os.environ) -> bool:
+    """Tell the system that started the gate that it is up (the service file
+    says Type=notify). Started any other way, there is nobody to tell."""
+    path = environ.get("NOTIFY_SOCKET")
+    if not path:
+        return False
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.connect(path)
+        s.sendall(b"READY=1")
+    return True
+
+
 def main(argv) -> int:
     with open(argv[1], "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -104,8 +175,30 @@ def main(argv) -> int:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *a: stop.set())
     signal.signal(signal.SIGINT, lambda *a: stop.set())
-    for server in (page, laptop):
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=page.serve_forever, daemon=True).start()
+    # "Started" means: the page answers. Only then is the system told, only
+    # after that does this release put its mark on the data (the data's
+    # version, and "this is the approved release"), and only then is the
+    # laptop's door served: its port is taken from the first moment, and a
+    # caller waits there until this release has fully started. A gate that
+    # does not get here ends with an error, has changed nothing and has
+    # answered no app, so that the installer can put the release from before
+    # back.
+    if not own_page_answers(cfg, door=page):
+        gate._safe_log("alert", what="own_page_does_not_answer")
+        page.shutdown()
+        laptop.server_close()       # never served: there is nothing to wait for
+        gate.close()
+        return 1
+    tell_the_system_ready()
+    try:
+        gate.updates.mark_started()
+    except Exception as e:
+        # The system has been told that the gate is up, so ending here would
+        # start it again and again, with the installer long gone. The gate
+        # stays up, makes no paid call, and says so on the page.
+        gate.updates.start_not_marked(type(e).__name__)
+    threading.Thread(target=laptop.serve_forever, daemon=True).start()
     while not stop.wait(TICK_SECONDS):
         try:
             gate.tick()

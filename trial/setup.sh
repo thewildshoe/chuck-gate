@@ -39,8 +39,8 @@ MARKER=/var/lib/chuck-gate-setup-done
 
 # --- filled in when a release is made (decision 3 settles the address) -------
 RELEASE_URL="https://raw.githubusercontent.com/thewildshoe/chuck-gate/main/releases"            # where release archives are fetched
-RELEASE_FINGERPRINT="491e7c8736db82d4e2307010083a0b655309588135c365314c1b4373a568a939" # names the release folder
-RELEASE_SHA256="8b9099fe0438157456bfc24db2bed8e35d98c3a2c2d6d3c804dafe848042c58a"      # checked before anything is unpacked
+RELEASE_FINGERPRINT="3b36877233983952d75c047674b016b48130f2f7b9d47fc087859dc2216430df" # names the release folder
+RELEASE_SHA256="e4fa9c9675bf932dbdc2a82f058f9e4a3ab8b3ad5510dffd0ed4a8f6fba5a650"      # checked before anything is unpacked
 TRIAL=1   # 1: made-up provider and made-up key (step 5). 0: real settings (step 9).
 # -----------------------------------------------------------------------------
 
@@ -127,7 +127,7 @@ install -d -m 0755 /opt/chuck-gate/installer/chuck_gate
 for f in __init__.py installer.py release.py; do
   install -m 0644 "$REL/chuck_gate/$f" "/opt/chuck-gate/installer/chuck_gate/$f"
 done
-UNITS="chuck-gate.service chuck-gate-install.service chuck-gate-install.path"
+UNITS="chuck-gate.service chuck-gate-install.service chuck-gate-install.path chuck-gate-host.service"
 [ "$TRIAL" = 1 ] && UNITS="$UNITS chuck-gate-made-up-provider.service"
 for unit in $UNITS; do
   install -m 0644 "$REL/server/$unit" "/etc/systemd/system/$unit"
@@ -222,12 +222,16 @@ grep -qs '^accounts_daemon *= *false' /etc/default/instance_configs.cfg || \
 #    without the marker, so a script that stopped above never leaves a gate
 #    running on a server whose logins are still open.
 #    The installer's own service is not started here: the watcher starts it
-#    when the gate leaves a request. If starting fails, the marker is taken
-#    away again, so the next start of the server runs this script once more.
-START="chuck-gate.service chuck-gate-install.path"
+#    when the gate leaves a request, and the system starts it once at every
+#    start of the server (it then finishes an update that was cut off). The
+#    small service that notes which server this is runs before the gate. If
+#    starting fails, the marker is taken away again, so the next start of
+#    the server runs this script once more.
+START="chuck-gate.service chuck-gate-install.path chuck-gate-host.service"
 [ "$TRIAL" = 1 ] && START="$START chuck-gate-made-up-provider.service"
 systemctl daemon-reload
 touch "$MARKER"
+systemctl enable chuck-gate-install.service
 systemctl enable --now $START || { rm -f "$MARKER"; echo "the gate did not start"; exit 1; }
 
 # 8. "Started" only means the program was launched. A gate that stops a moment
@@ -246,7 +250,7 @@ done
 if [ "$ok" != 1 ]; then
   echo "the gate started but does not answer; its last lines:"
   journalctl -u chuck-gate.service -n 30 --no-pager -o cat || true
-  systemctl disable --now $START || true
+  systemctl disable --now $START chuck-gate-install.service || true
   rm -f "$MARKER"
   exit 1
 fi

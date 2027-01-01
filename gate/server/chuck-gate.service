@@ -7,14 +7,27 @@
 Description=Chuck gate (keys, budgets, approvals, log)
 # Start only after the clock has been set from the network: the gate refuses
 # to work with a clock that is behind its own log.
-After=network-online.target time-sync.target tailscaled.service
-Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target tailscaled.service chuck-gate-host.service
+Wants=network-online.target time-sync.target chuck-gate-host.service
 # Never before the setup script has finished: it closes the logins first and
 # writes this marker as its last step but one.
 ConditionPathExists=/var/lib/chuck-gate-setup-done
 
 [Service]
-Type=simple
+# The gate says itself when it is up: after both doors are open and its own
+# page has answered (serve.py). Until then a start is not finished, and a
+# start that never gets there has failed. The installer relies on this to
+# step back from a release that does not start. A release older than this
+# rule never says it and cannot run under this file.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=90
+# A gate that is told to stop ends within a second. One that does not is
+# ended by the system after this time, which is safe at any moment (a call
+# cut off that way is put to review at the next start). Without this line
+# the system would wait 90 seconds, and the time the installer gives a
+# restart counts from before the old gate has stopped.
+TimeoutStopSec=15
 User=chuck-gate
 Group=chuck-gate
 WorkingDirectory=/opt/chuck-gate/releases/current
@@ -47,8 +60,9 @@ AmbientCapabilities=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # Never the cloud's "metadata" address: it hands out the text the server was
 # created with, and a login token of the cloud project if one is attached.
+# The second address is the same service on a server without IPv4.
 # CHECK on the server that name lookups still work with this line.
-IPAddressDeny=169.254.169.254
+IPAddressDeny=169.254.169.254 fd20:ce::254
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

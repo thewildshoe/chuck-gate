@@ -124,10 +124,15 @@ class Budgets:
             "SELECT COUNT(*) FROM ledger WHERE provider=? AND month=? AND state='review'",
             (provider, month)).fetchone()[0]
 
-    def carry_over(self, provider: str, micro: int):
+    def carry_over(self, provider: str, micro: int, month: str | None = None):
         """Money a provider charged that the gate did not count. It belongs to
-        no app, and counts against the total cap."""
-        day, month = self.day_month()
+        no app, and counts against the total cap. With `month`, it is put in
+        that finished month, so that it is not on the running month's count."""
+        day, this_month = self.day_month()
+        if month is None or month == this_month:
+            month = this_month
+        else:
+            day = month + "-01"
         self.g.db.execute(
             "INSERT INTO ledger(app_id,operation,provider,day,month,reserved,actual,state,"
             "created) VALUES('','(counted from the provider figure)',?,?,?,?,?,'cleared',?)",

@@ -12,6 +12,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import secrets
@@ -93,6 +94,9 @@ def _page_origin(page_origin) -> tuple[str, str]:
     return origin, host
 
 
+# how many further reasons for a hold are kept beside the first
+HOLD_REASONS_MORE = 4
+
 class _Result:
     def __init__(self, cur):
         self.rows = cur.fetchall()
@@ -132,6 +136,9 @@ class DB:
             self.con.close()
 
 
+# what the system may say about which server this is: a short plain name
+HOST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
 class Gate:
     def __init__(self, data_dir: str, operations: OperationList, transport, *,
                  page_origin: str, setup_code: str | None = None, clock=time.time,
@@ -141,7 +148,8 @@ class Gate:
                  program_dir: str | None = None, fetcher=None,
                  install_result: str | None = None, certificate_end=None,
                  push_transport=None, doorbell_contact: str | None = None,
-                 test_mode: bool = False, monotonic=time.monotonic):
+                 test_mode: bool = False, monotonic=time.monotonic,
+                 host_id_file: str | None = None):
         """`page_origin` is the page's web address, for example
         https://name.example. Passkeys are tied to it, so it is chosen once.
         `setup_code` is needed only the first time a new gate starts.
@@ -150,7 +158,12 @@ class Gate:
         checks its own files at start. `fetcher` brings a release by its
         fingerprint. `certificate_end` says when the page's certificate ends.
         `push_transport` sends the doorbell. `test_mode` is shown on the status
-        page: the provider connection is set up for the made-up provider."""
+        page: the provider connection is set up for the made-up provider.
+        `host_id_file` is a file, written by the system and not by the gate,
+        that names the server the gate runs on. The gate does not care what
+        the name is, only whether it is the one it saw last."""
+        self.host_id_file = host_id_file
+        self.host_not_known = False
         self.heartbeat_seconds, self.gap_seconds = heartbeat_seconds, gap_seconds
         # a clock that only counts running time, never set by anyone: beside
         # the real clock it shows when the real clock was moved
@@ -229,6 +242,7 @@ class Gate:
             self.put_on_hold("the log was silent for a long time: the gate was off, "
                              "or was restored from a backup",
                              last_line_at=self.log.last_ts, silent_hours=round(gap / 3600, 1))
+        self._check_host()
         # These lines are owed: if the log cannot take them now, they are
         # kept and written late, like the end of a paid call.
         if self.log.cut_bytes:
@@ -244,6 +258,39 @@ class Gate:
         self.updates.check_at_start()
         self._last_heartbeat = self.clock()
         self._last_tick = (self.clock(), self.monotonic())
+
+    def _read_host_id(self) -> str | None:
+        try:
+            with open(self.host_id_file, "rb") as f:
+                raw = f.read(200)
+            name = raw.decode("ascii").strip()
+        except (OSError, ValueError):
+            return None
+        return name if HOST_ID.fullmatch(name) else None
+
+    def _check_host(self):
+        """A copy of the server's disk that is started as a new server (a
+        restore) brings the gate's data along, and with them the name of the
+        server they were last used on. The system tells the gate, in a file
+        the gate cannot write, which server this is. Another name than last
+        time means a restored or moved disk, however short the gap in the
+        log: the gate goes on hold, as after a long silence. A name that
+        cannot be read, where one was read before, holds as well: it cannot
+        be ruled out. The very first name is only noted."""
+        if not self.host_id_file:
+            return
+        seen, now = self._meta("host_id"), self._read_host_id()
+        if now is None:
+            self.host_not_known = True
+            if seen is not None:
+                self.put_on_hold("the gate cannot tell which server it runs on, so this "
+                                 "may be a restored copy")
+        elif seen is None:
+            self._set_meta("host_id", now)
+        elif seen != now:
+            self.put_on_hold("this is not the server the gate last ran on: it was restored "
+                             "from a copy, or its disk was moved to a new server")
+            self._set_meta("host_id", now)
 
     def close(self):
         self._flush_not_listed(force=True)
@@ -265,7 +312,9 @@ class Gate:
         (a backup from the middle of an earlier hold, brought back) moves the
         hold's start to now: figures and recovery papers from before it no
         longer count for resuming. From the page's door, which anyone who
-        reaches it can call again and again, that happens once per hold."""
+        reaches it can call again and again, that happens once per hold.
+        The further reason is kept beside the first, for the page: a long
+        silence and another server at one start are two things to know."""
         with self.lock:
             held = self.hold()
             if held is None:
@@ -274,10 +323,19 @@ class Gate:
                 return
             else:
                 held["since"] = self.clock()
+                also = held.get("also", [])
+                if why != held.get("why") and why not in also and len(also) < HOLD_REASONS_MORE:
+                    held["also"] = also + [why]
             if _from_page:
                 held["phone_said"] = True
             self._set_meta("hold", json.dumps(held))
             self._safe_log("gate_on_hold", why=why, **detail)
+            # Nothing that waited outlives a hold (see the page's "resume"),
+            # so it ends here and not only there: until the hold is lifted,
+            # which can be days, its content would stay readable on the page
+            # and its reminders would ring. After a restore that includes
+            # requests that were denied or approved after the copy was made.
+            self.phone.end_waiting("the gate is on hold")
         self.ring_doorbell()
 
     def must_serve(self):
@@ -554,11 +612,15 @@ class Gate:
 
     def run_call(self, door: str, app: dict, op, data: bytes, model: str, limits: dict,
                  worst: int, over_per_call_ok: bool = False,
-                 request_id: str | None = None) -> dict:
-        """Make one paid call. The key is added here and nowhere else."""
-        # asked again here, at the last moment: a hold or a provider's stop
-        # that came after the first check still stops this call
+                 request_id: str | None = None, standing_id: str | None = None) -> dict:
+        """Make one paid call. The key is added here and nowhere else.
+        `standing_id`: private data that goes out under a standing approval,
+        not under the owner's own approval of this one request; its size is
+        counted against that approval's amount for the day."""
+        # asked again here, at the last moment: a hold, a pause or a
+        # provider's stop that came after the first check still stops this call
         self.must_serve()
+        self.phone.app_may_call(app)
         self.phone.provider_may_be_used(op.provider.name)
         if self.clock() < self.log.last_ts:
             # the clock was set back: a "new day" must not give a fresh budget
@@ -574,12 +636,20 @@ class Gate:
         # that if a provider bills more than the worst case, only that many
         # calls can overrun before the operation is stopped. An approved call
         # is not held back: each one takes a tap on the phone.
-        ledger = self.budgets.reserve(app, op, worst, over_per_call_ok,
-                                      op.max_in_flight if door == "laptop" else None)
+        counted_on = self.phone.count_standing(standing_id, len(data)) if standing_id else None
+        try:
+            ledger = self.budgets.reserve(app, op, worst, over_per_call_ok,
+                                          op.max_in_flight if door == "laptop" else None)
+        except BaseException:
+            if standing_id:
+                self.phone.uncount_standing(counted_on, len(data))  # nothing was sent
+            raise
         ctx = dict(app=app["app_id"], app_name=app["name"], operation=op.name, model=model,
                    ledger=ledger)
         if request_id:
             ctx["request_id"] = request_id
+        if standing_id:
+            ctx["standing"] = standing_id
         try:
             with self.lock:
                 body_hash = self.log.store_body(data)
@@ -587,6 +657,8 @@ class Gate:
                                        worst_micro=worst, **ctx)
         except LogUnavailable:
             self.budgets.release(ledger)    # nothing was sent
+            if standing_id:
+                self.phone.uncount_standing(counted_on, len(data))
             raise Refused("log_unavailable") from None
         headers = {"Content-Type": "application/json", **op.extra_headers,
                    op.provider.auth_header: op.provider.auth_prefix + key}
@@ -595,40 +667,55 @@ class Gate:
                                          data if op.method == "POST" else None, self.timeout)
         except NotSent as e:
             # no connection was made, so nothing was sent and nothing charged
+            if standing_id:
+                self.phone.uncount_standing(counted_on, len(data))
             return self._ended(door, ledger, "released", 0, "provider_not_reached", start, ctx,
                                reason=str(e)[:80], freed_micro=worst)
         except Exception as e:  # the connection died: nobody knows what was charged
             return self._ended(door, ledger, "review", None, "provider_unclear", start, ctx,
                                reason=type(e).__name__, counted_micro=worst)
-        text, leaked = self.scrub(raw.decode("utf-8", "replace"))
+        # From here on the provider has answered. Whatever goes wrong while
+        # the answer is read (one nested too deep for the reader, say) must
+        # still end the call: left as it is, the money would stay reserved,
+        # the operation would count as busy until the gate's next start, and
+        # the log would have a start without an end. What was charged is not
+        # known then: counted in full, and into the owner's review.
         try:
-            answer = json.loads(text)
-            # look again after decoding, in case only part of the key was escaped
-            decoded, found = self.scrub(json.dumps(answer, ensure_ascii=False))
-            if found:
-                text, leaked = decoded, True
-        except ValueError:
-            answer = None
-        answer_hash = self._store_answer(text)
-        if status in op.provider.refused_before_work:
+            text, leaked = self.scrub(raw.decode("utf-8", "replace"))
+            try:
+                answer = json.loads(text)
+                # look again after decoding, in case only part of the key was escaped
+                decoded, found = self.scrub(json.dumps(answer, ensure_ascii=False))
+                if found:
+                    text, leaked = decoded, True
+            except ValueError:
+                answer = None
+            answer_hash = self._store_answer(text)
+            cost = state = stop = None
+            clear_refusal = status in op.provider.refused_before_work
+            if not clear_refusal and 200 <= status < 300:
+                usage = self.ops.real_usage(op, model, answer)
+                if usage is None:
+                    # the answer does not say what it cost: counted in full until reviewed
+                    cost, state = None, "review"
+                else:
+                    cost, state = self.ops.cost_of(op, model, usage), "settled"
+                    over = {u: n for u, n in usage.items() if n > limits[u]}
+                    if over or cost > worst:
+                        stop = dict(operation=op.name, why="cost more than its worst case",
+                                    cost_micro=cost, worst_micro=worst, over_units=over,
+                                    app=app["app_id"], model=model, ledger=ledger)
+        except Exception as e:
+            return self._ended(door, ledger, "review", None, "provider_unclear", start, ctx,
+                               status=status, reason="answer_not_read:" + type(e).__name__,
+                               counted_micro=worst)
+        if clear_refusal:
             # a clear refusal before any work: the reservation is freed
             return self._ended(door, ledger, "released", 0, "provider_refused", start, ctx,
                                status=status, answer=answer_hash, freed_micro=worst)
         if not 200 <= status < 300:
             return self._ended(door, ledger, "review", None, "provider_unclear", start, ctx,
                                status=status, answer=answer_hash, counted_micro=worst)
-        usage = self.ops.real_usage(op, model, answer)
-        stop = None
-        if usage is None:
-            # the answer does not say what it cost: counted in full until reviewed
-            cost, state = None, "review"
-        else:
-            cost, state = self.ops.cost_of(op, model, usage), "settled"
-            over = {u: n for u, n in usage.items() if n > limits[u]}
-            if over or cost > worst:
-                stop = dict(operation=op.name, why="cost more than its worst case",
-                            cost_micro=cost, worst_micro=worst, over_units=over,
-                            app=app["app_id"], model=model, ledger=ledger)
         if leaked:
             return self._ended(door, ledger, state, cost, "answer_withheld", start, ctx,
                                stop=stop, answer=answer_hash, cost_micro=cost)
@@ -667,6 +754,7 @@ class LaptopDoor:
         "call": {"operation", "body", "needs_approval", "private", "note"},
         "collect": {"request_id"},
         "log": {"after"},
+        "door_check": {"reached"},
     }
     NO_TOKEN = {"pair"}
 
@@ -697,7 +785,9 @@ class LaptopDoor:
             json.dumps(payload, ensure_ascii=False).encode("utf-8")
             return getattr(self, "_" + name)(app, payload)
         except Refused as r:
-            return g.refuse("laptop", r.code, request=name, **who, **r.detail)
+            out = g.refuse("laptop", r.code, request=name, **who, **r.detail)
+            # besides the code, only what the refusing place chose to tell
+            return {**r.answer, **out}
         except (UnicodeEncodeError, RecursionError):
             return g.refuse("laptop", "bad_request", request=name, **who)
         except Exception as e:      # a fault in the gate: still an answer and a log line
@@ -741,6 +831,7 @@ class LaptopDoor:
 
     def _call(self, app, p) -> dict:
         g = self.g
+        g.phone.app_may_call(app)       # a paused app is refused before anything is looked at
         op, data, model, limits, worst = g.check_call(app, p.get("operation"), p.get("body"))
         marked, private, note = p.get("needs_approval"), p.get("private"), p.get("note", "")
         # only a real true or false counts: 1, "yes" and the like are refused
@@ -752,19 +843,24 @@ class LaptopDoor:
         if marked is True:
             reasons.append("the app marked it as needing approval")
         # "Private" comes from the token. The caller can add it, never remove it.
-        if (app["private"] or private is True) and \
-                not g.phone.standing_covers(app, op, len(data)):
-            reasons.append("private data, and no standing approval covers it")
+        standing = None
+        if app["private"] or private is True:
+            standing, why = g.phone.standing_for(app, op, len(data))
+            if standing is None:
+                reasons.append(why)
         caps = g.db.execute("SELECT per_call FROM budgets WHERE app_id=?",
                             (app["app_id"],)).fetchone()
         if caps is not None and worst > caps[0]:
             reasons.append("over the app's per-call limit")
         if reasons:
             return g.phone.create_waiting(app, op, data, model, worst, reasons, note)
-        return g.run_call("laptop", app, op, data, model, limits, worst)
+        return g.run_call("laptop", app, op, data, model, limits, worst, standing_id=standing)
 
     def _collect(self, app, p) -> dict:
         return self.g.phone.collect(app, p.get("request_id"))
+
+    def _door_check(self, app, p) -> dict:
+        return self.g.phone.laptop_door_report(app, p.get("reached"))
 
     def _log(self, app, p) -> dict:
         after = p.get("after", 0)

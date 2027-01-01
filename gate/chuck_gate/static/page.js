@@ -157,6 +157,10 @@ async function placeVerdict() {
   // No answer is not "the same log": the saved place is kept as it is.
   return out.ok ? out.verdict : "not_compared";
 }
+// every reason the gate has for its hold: the first, and any that came after
+function holdReasons(hold) {
+  return [hold.why].concat(hold.also || []).join(". Also: ");
+}
 function showPlace(status, verdict) {
   const box = clear($("log"));
   let saved = savedPlace();
@@ -167,6 +171,11 @@ function showPlace(status, verdict) {
       : "The gate's log is not the log this phone saw before. The gate is on hold.", "card alert"));
   } else if (verdict === "not_compared" && saved) {
     box.append(el("p", "The gate did not compare its log with the place saved in this phone. The saved place is kept. Press Refresh to try again.", "card alert"));
+  } else if (status.on_hold && saved) {
+    // On hold the gate may be a restored copy, and the real one may answer
+    // here again later: the place saved from before the hold is the
+    // evidence, and stays until the gate has resumed.
+    box.append(el("p", "The gate is on hold: the place saved in this phone is kept as it is until the gate has resumed.", "quiet"));
   } else {
     saved = { epoch: status.log_epoch, lines: status.log_lines, fingerprint: status.log_fingerprint };
     localStorage.setItem("gate-place", JSON.stringify(saved));
@@ -174,21 +183,40 @@ function showPlace(status, verdict) {
   fact(box, "Lines in the log", status.log_lines);
   fact(box, "Place saved in this phone", saved.lines + " lines");
   fact(box, "Its fingerprint", saved.fingerprint, "mono");
+  const lines = el("div");
+  box.append(button("Show the latest lines", async () => {
+    const out = await must("view_log");
+    clear(lines);
+    lines.append(el("p", "The latest " + out.lines.length + " of " + out.of + " lines, newest first. A request's content is never shown here.", "quiet"));
+    for (const l of out.lines.slice().reverse()) {
+      const facts = Object.keys(l.facts).sort().map((k) => k + " " + (k.endsWith("_micro") ? dollars(l.facts[k]) : l.facts[k]));
+      fact(lines, l.seq + ", " + when(l.at), l.kind + (facts.length ? ": " + facts.join(", ") : ""));
+    }
+  }), lines);
 }
 
 // ---- drawing ---------------------------------------------------------------
 
-function drawAlerts(s) {
+function drawAlerts(s, here) {
   const box = clear($("alerts"));
   const alerts = [];
   if (s.test_mode_made_up_provider) { alerts.push("TEST MODE: this gate talks to a made-up provider, not a real one."); }
-  if (s.on_hold) { alerts.push("ON HOLD since " + when(s.on_hold.since) + ": " + s.on_hold.why); }
+  if (s.on_hold) { alerts.push("ON HOLD since " + when(s.on_hold.since) + ": " + holdReasons(s.on_hold)); }
+  if (s.server_not_known) { alerts.push("The gate could not read which server it runs on. Until it can, a restore from a copy is only noticed after a long gap or by this phone."); }
   if (s.release.problem) { alerts.push("No paid calls: " + s.release.problem + "."); }
   if (s.log_broken) { alerts.push("No paid calls: the log cannot be written or does not verify (" + s.log_broken + ")."); }
   if (s.disk_low) { alerts.push("The disk is nearly full: paid calls are stopped."); }
   if (s.clock_behind_log) { alerts.push("The server's clock is behind its own log until " + when(s.clock_behind_log_until) + "."); }
   if (s.log_lines_owed) { alerts.push(s.log_lines_owed + " log lines are still owed and will be written late."); }
   if (s.certificate_problem) { alerts.push("The page's certificate could not be checked."); }
+  if (s.quiet_hours === null && s.setup === "ready") { alerts.push("No quiet hours are set: a request that can wait a day rings at night too. Set them under Changes."); }
+  for (const a of s.apps) {
+    if (a.paused_since !== null) { alerts.push(a.app + " is PAUSED since " + when(a.paused_since) + ": its paid calls are refused. Lift the pause under Changes, with the approver."); }
+  }
+  for (const a of s.standing_approvals) {
+    if (a.ends !== null && !a.covers_now) { alerts.push("The standing approval of " + a.app + " for " + a.operation + " has ENDED: its private requests now wait for you one by one."); }
+    else if (a.ends !== null && a.ends - Date.now() / 1000 < 7 * 86400) { alerts.push("The standing approval of " + a.app + " for " + a.operation + " ends " + when(a.ends) + "."); }
+  }
   if (s.certificate_days_left !== null && s.certificate_days_left < 14) {
     alerts.push("The page's certificate ends in " + s.certificate_days_left + " days.");
   }
@@ -197,10 +225,30 @@ function drawAlerts(s) {
     alerts.push("Stopped provider " + p.provider + ": " + p.why + " (by " + dollars(p.difference_micro) + ").");
   }
   if (s.requests_ended_unclear.length) { alerts.push(s.requests_ended_unclear.length + " approved requests ended unclear. See the review pile."); }
+  if (s.release.stepped_back && Date.now() / 1000 - s.release.stepped_back.at < 7 * 86400) {
+    alerts.push("The update of " + when(s.release.stepped_back.at) + " did not start. The gate put the release from before back by itself and runs on it. Nothing else changed.");
+  }
   if (s.release.installed_needs_restart) {
     alerts.push("An update is installed but the gate has not restarted with it. Restart the server from your cloud account's page.");
   } else if (s.release.waiting_for_installer) {
     alerts.push("An update is being installed. If nothing happens within 10 minutes it is withdrawn and you can try again.");
+  }
+  // the laptop's own check of this page's door (it should find it closed)
+  for (const c of s.laptop_checks_of_this_page) {
+    if (c.warn) {
+      // stays for a week after the last such report: a later "closed" is the laptop's word too
+      alerts.push("The laptop said it can reach this page (app " + c.app + ", " + when(c.last_reached) + ")." + (c.reached ? "" : " Its latest report says closed.") + " It should not be able to: look at the private network's rules and at its list of machines.");
+    }
+  }
+  // the doorbell: found at the server trial, where nobody could see whether it would ring
+  if (s.setup === "ready") {
+    if (!s.doorbells.length) {
+      alerts.push("No doorbell is on: nothing rings when something waits. Turn it on under Doorbell.");
+    } else if (["off", "unknown_to_gate", "blocked"].includes(here.state)) {
+      alerts.push("This browser's doorbell is off: it will not ring here. See Doorbell.");
+    }
+    const last = s.rings[s.rings.length - 1];
+    if (last && ringFailed(last)) { alerts.push("The last ring, " + when(last.at) + ", did not get through. See Doorbell."); }
   }
   for (const a of alerts) { box.append(el("p", a, "card alert")); }
 }
@@ -212,6 +260,15 @@ function drawSetup(s) {
   box.append(el("h2", "First setup"));
   if (s.setup === "await_approver") {
     box.append(el("p", "Type the setup code you made up when you created the server. Then this phone makes the approver."));
+    if (s.setup_code_ends) {
+      const over = Date.now() / 1000 > s.setup_code_ends;
+      box.append(el("p", over ? "The setup code's hour is over (it ended " + when(s.setup_code_ends) + "). It no longer works: the server has to be created again."
+        : "The setup code works until " + when(s.setup_code_ends) + ".", over ? "card alert" : "quiet"));
+    }
+    if (navigator.brave) {
+      // found at the trial: Brave on Android offers a new passkey only Google's own store
+      box.append(el("p", "This looks like the Brave browser. Open this page in Chrome instead: there you can choose where the approver's passkey is kept.", "card alert"));
+    }
     const code = input("Setup code", "password", box);
     box.append(button("Register this phone as the approver", async () => {
       const reg = await newPasskey();
@@ -247,14 +304,15 @@ function drawHold(s) {
   box.hidden = !s.on_hold;
   if (!s.on_hold) { return; }
   box.append(el("h2", "The gate is on hold"));
-  box.append(el("p", s.on_hold.why + ". No paid call is made until you resume. Do these in order:"));
+  box.append(el("p", holdReasons(s.on_hold) + ". No paid call is made until you resume. Do these in order:"));
   box.append(el("p", "1. In the weekly comparison below, type in each provider's own figure for this month."));
-  box.append(el("p", "2. Go through the apps, approvers, standing approvals and budgets below. Correct anything you changed since the backup: cancel tokens and remove approvers again."));
+  box.append(el("p", "2. Go through the apps, approvers, standing approvals and budgets below. Correct anything you changed since the backup: cancel tokens, pause apps and remove approvers again."));
   box.append(el("p", "3. If you used a recovery code since the backup, make two new recovery papers under Make a change, and destroy the old ones."));
   const checked = input("I went through the lists and corrected them", "checkbox", box);
   const used = input("I used a recovery code since the backup", "checkbox", box);
   box.append(button("4. Resume (approver)", async () => {
-    await change("resume_gate", { lists_checked: checked.checked, used_recovery_code: used.checked });
+    const resumed = await change("resume_gate", { lists_checked: checked.checked, used_recovery_code: used.checked });
+    if (resumed.ended_waiting) { say(resumed.ended_waiting + " requests that waited for approval were ended. The apps ask again."); }
     localStorage.removeItem("gate-place");
     say("The gate has resumed.");
     await draw();
@@ -271,9 +329,13 @@ async function drawWaiting() {
     fact(card, "Provider", w.provider);
     fact(card, "Goes to", w.destination, "mono");
     fact(card, "Operation, model", w.operation + ", " + w.model);
-    fact(card, "Worst-case cost", dollars(w.worst_case_micro));
-    fact(card, "Budget left", dollars(w.budget_left_micro));
-    fact(card, "Expires", when(w.expires));
+    fact(card, "It can cost at most", dollars(w.worst_case_micro));
+    fact(card, "Budget left right now", dollars(w.budget_left_micro));
+    // nothing is set aside while a request waits: it is counted when it runs
+    if (!w.fits_now) { card.append(el("div", "This does not fit the budget right now. If you approve it, it will not run.", "unchecked")); }
+    if (w.app_waiting_worst_case_micro !== w.worst_case_micro) { fact(card, "All of this app's waiting requests together, at most", dollars(w.app_waiting_worst_case_micro)); }
+    fact(card, "Asked", when(w.asked));
+    fact(card, "Waits until", when(w.expires) + (w.wait === "long" ? " (a request that can wait a day)" : " (a request that cannot wait: 15 minutes)"));
     fact(card, "Size", w.bytes + " bytes");
     fact(card, "Fingerprint", w.fingerprint, "mono");
     fact(card, "Why it needs you", w.why.join("; "));
@@ -292,6 +354,11 @@ async function drawWaiting() {
       await must("deny", { request_id: w.request_id });
       say("Denied.");
       await drawWaiting();
+    }, "no"));
+    card.append(button("Deny and pause " + w.app, async () => {
+      const out = await must("pause_app", { app: w.app });
+      say(w.app + " is paused, and what waited of it is denied (" + out.denied + "). Lifting the pause takes the approver.");
+      await draw();
     }, "no"));
     card.append(button("View content", async () => {
       const c = await must("view_content", { request_id: w.request_id });
@@ -353,6 +420,9 @@ function drawComparison(s) {
   for (const c of s.comparison) {
     const card = el("div", null, c.due ? "card alert" : "card");
     card.append(el("h3", c.provider + (c.due ? " (due)" : "")));
+    if (c.key_changed_since) {
+      card.append(el("p", "The key was changed. No paid call is made at " + c.provider + " until its figure is typed in once more: a new key may belong to another account.", "quiet"));
+    }
     fact(card, "Last typed", c.typed_at ? dollars(c.typed_micro) + " on " + when(c.typed_at) : "never");
     if (c.typed_at) { fact(card, "The gate counted then", dollars(c.gate_micro_then)); }
     const figure = input("Provider's figure for this month", "text", card);
@@ -363,6 +433,29 @@ function drawComparison(s) {
       await draw();
     }));
     box.append(card);
+    const last = c.last_month;
+    if (last) {
+      // the weekly comparison sees the running month only: a month's last days
+      // are compared once, in the next month, with the provider's final figure
+      const lcard = el("div", null, last.due ? "card alert" : "card");
+      lcard.append(el("h3", c.provider + ", final figure for " + last.month + (last.due ? " (due)" : "")));
+      fact(lcard, "Typed", last.typed_at ? dollars(last.typed_micro) + " on " + when(last.typed_at) : "not yet");
+      if (last.typed_at) { fact(lcard, "The gate counted for that month", dollars(last.gate_micro_then)); }
+      if (last.lifts_stop) {
+        lcard.append(el("p", "Spending at " + c.provider + " is stopped over " + last.month + ". Only that month's final figure settles it: in line with the gate's count, it lifts the stop; higher, the difference is counted when you resume the provider. A figure typed wrongly can be typed again here.", "quiet"));
+      }
+      if (!last.taken_now) {
+        lcard.append(el("p", "Taken from the second day of the month (UTC): on the first, the provider's page may still be filling in.", "quiet"));
+      }
+      const final = input("Provider's final figure for " + last.month, "text", lcard);
+      lcard.append(button("Enter (approver)", async () => {
+        const out = await change("enter_last_month_figure", { provider: c.provider, micro: micro(final.value) });
+        say(out.stopped ? "Higher than the gate's count for " + out.month + " by " + dollars(out.difference_micro) + ": spending at " + c.provider + " is stopped."
+          : "In line with the gate's count for " + out.month + " (" + dollars(out.gate_micro) + ").");
+        await draw();
+      }));
+      box.append(lcard);
+    }
   }
 }
 
@@ -370,7 +463,14 @@ function drawLists(s) {
   const box = clear($("lists"));
   box.append(el("h3", "Apps"));
   for (const a of s.apps) {
-    fact(box, a.app + (a.private ? " (private)" : ""), (a.has_token ? "has a token" : "no token") + "; " + (a.operations.join(", ") || "no operations"));
+    fact(box, a.app + (a.private ? " (private)" : ""), (a.paused_since === null ? "" : "PAUSED since " + when(a.paused_since) + "; ") + (a.has_token ? "has a token" : "no token") + "; " + (a.operations.join(", ") || "no operations"));
+    if (a.paused_since === null) {
+      box.append(button("Pause " + a.app, async () => {
+        const out = await must("pause_app", { app: a.app });
+        say(a.app + " is paused. Requests of it that were denied: " + out.denied + ". Lifting the pause takes the approver.");
+        await draw();
+      }, "no"));
+    }
   }
   box.append(el("h3", "Approvers"));
   for (const a of s.approvers) {
@@ -380,7 +480,20 @@ function drawLists(s) {
     fact(box, a.id.slice(0, 12) + "...", text);
   }
   box.append(el("h3", "Standing approvals"));
-  for (const a of s.standing_approvals) { fact(box, a.app + " to " + a.operation, "up to " + a.max_bytes + " bytes (id " + a.id + ")"); }
+  for (const a of s.standing_approvals) {
+    let text = "up to " + a.max_bytes + " bytes a call";
+    if (a.ends === null) {
+      text += "; HAS NO END DATE AND NO DAILY AMOUNT, so it covers nothing: cancel it and make it anew";
+    } else {
+      text += "; today " + a.used_today + " of " + a.daily_bytes + " bytes; " + (a.covers_now ? "ends " + when(a.ends) : "ENDED " + when(a.ends));
+    }
+    fact(box, a.app + " to " + a.operation, text + " (id " + a.id + ")");
+  }
+  box.append(el("h3", "Can the laptop reach this page?"));
+  box.append(el("p", "The laptop's gate command tries this page's door about once an hour and tells the gate. It should find it closed. This is the laptop's own word: your look at the private network's rules stays the real check.", "quiet"));
+  for (const c of s.laptop_checks_of_this_page) {
+    fact(box, c.app, c.at === null ? "no report yet" : (c.reached ? "REACHED" : "closed") + ", checked " + when(c.at) + (c.warn && !c.reached ? "; REACHED on " + when(c.last_reached) : ""));
+  }
   box.append(el("h3", "Other"));
   fact(box, "Keys entered for", s.keys_entered_for.join(", ") || "none");
   fact(box, "Recovery codes left", s.recovery_codes_left);
@@ -396,7 +509,8 @@ const CHANGES = {
   set_budget: ["Set an app's budget", [["app", "text", "App name"], ["per_call", "money", "Per call, without asking"], ["daily", "money", "Per day"], ["monthly", "money", "Per month"]]],
   set_total_cap: ["Set the total cap", [["micro", "money", "Total cap"]]],
   set_key: ["Enter a provider key", [["provider", "provider", "Provider"], ["key", "secret", "Key"]]],
-  add_standing_approval: ["Standing approval for private data", [["app", "text", "App name"], ["operation", "text", "Operation"], ["max_bytes", "int", "Largest size in bytes"]]],
+  add_standing_approval: ["Standing approval for private data (takes the place of the one this app has for the operation)", [["app", "text", "App name"], ["operation", "text", "Operation"], ["max_bytes", "int", "Largest size of one call, in bytes"], ["daily_bytes", "int", "Most in one day, in bytes"], ["days", "int", "Ends after how many days"]]],
+  resume_app: ["Lift the pause of an app", [["app", "text", "App name"]]],
   cancel_standing_approval: ["Cancel a standing approval", [["standing_id", "text", "Its id"]]],
   resume_operation: ["Resume a stopped operation", [["operation", "text", "Operation"]]],
   resume_provider: ["Resume a stopped provider (counts the difference)", [["provider", "provider", "Provider"]]],
@@ -406,6 +520,8 @@ const CHANGES = {
   cancel_recovery: ["Cancel a recovery that is waiting", [["credential_id", "approver", "Approver"]]],
   new_recovery_codes: ["Make two new recovery papers", []],
   remove_doorbell: ["Remove a doorbell", [["doorbell_id", "text", "Its id"]]],
+  set_quiet_hours: ["Set the quiet hours (requests that can wait a day do not ring then)", [["start", "text", "From, as 23:00"], ["end", "text", "Until, as 08:00"], ["time_zone", "text", "Your time zone, as Europe/Paris"]]],
+  no_quiet_hours: ["No quiet hours: ring at any hour", []],
 };
 
 function drawChanges(s) {
@@ -462,7 +578,7 @@ function drawChanges(s) {
         result.append(el("p", out.pairing_code, "mono big"));
       }
       if (out.recovery_codes) { showCodes(result, out.recovery_codes); }
-      if (out.standing_id) { result.append(el("p", "Standing approval id: " + out.standing_id)); }
+      if (out.standing_id) { result.append(el("p", "Standing approval id: " + out.standing_id + (out.replaced && out.replaced.length ? ". It took the place of the one before; what the app sent today stays counted." : ""))); }
       if (out.counted_micro !== undefined) { result.append(el("p", "Counted against the total cap: " + dollars(out.counted_micro))); }
       const fresh = await must("view_status");
       setApprovers(fresh.approvers);
@@ -473,6 +589,9 @@ function drawChanges(s) {
 function drawUpdate(s) {
   const box = clear($("update"));
   fact(box, "Installed release", s.release.installed, "mono");
+  if (s.release.stepped_back) {
+    fact(box, "Last update that did not start (" + when(s.release.stepped_back.at) + ")", s.release.stepped_back.from, "mono");
+  }
   const fp = input("Paste the whole fingerprint from the project chat", "text", box);
   const found = el("div");
   box.append(button("Fetch and check", async () => {
@@ -499,10 +618,70 @@ function drawUpdate(s) {
   }
 }
 
-function drawBell(s) {
+const RING_WORDS = {
+  accepted: () => "accepted by the notification service",
+  refused: (d) => "REFUSED by the notification service (answer " + d.detail + ")",
+  gone: () => "the phone's browser had dropped this doorbell, and the gate removed it",
+  not_reached: (d) => "the notification service was NOT reached (" + d.detail + ")",
+  not_sent: (d) => "NOT sent (" + d.detail + ")",
+  sending: () => "being sent",
+};
+function ringWords(d) { return RING_WORDS[d.result] ? RING_WORDS[d.result](d) : String(d.result); }
+function ringFailed(r) { return r.doorbells.some((d) => d.result !== "accepted" && d.result !== "sending"); }
+
+// What this browser itself knows about its doorbell: whether it still has
+// one, whether the gate knows it, and when it last got a ring (noted by
+// bell.js). It is shown to the owner only; the gate never relies on it.
+async function bellHere(s) {
+  const here = { state: "none", id: null, last: null };
+  try {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) { return here; }
+    here.state = "off";
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (reg) { reg.update().catch(() => {}); }    // a new release may bring a new bell.js
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (sub) {
+      // the gate's name for a doorbell: the start of the SHA-256 of its address
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sub.endpoint));
+      here.id = Array.from(new Uint8Array(hash).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+      here.state = s.doorbells.some((d) => d.id === here.id) ? "on" : "unknown_to_gate";
+    }
+    if (Notification.permission === "denied") { here.state = "blocked"; }
+    if ("caches" in window) {
+      const noted = await caches.match("/last-ring", { cacheName: "gate-bell" });
+      const at = noted ? Number(await noted.text()) : 0;
+      if (at > 0) { here.last = at / 1000; }
+    }
+  } catch (e) {
+    here.state = "unclear";
+  }
+  return here;
+}
+
+const BELL_HERE = {
+  on: ["The doorbell is on in this browser.", "quiet"],
+  off: ["The doorbell is OFF in this browser: nothing rings here. Turn it on with the button below.", "card alert"],
+  unknown_to_gate: ["This browser has a doorbell that the gate does not know. Turn it on again with the button below.", "card alert"],
+  blocked: ["Notifications are blocked for this page in this browser. Allow them in the browser's settings for this site, then use the button below.", "card alert"],
+  none: ["This browser has no notifications for web pages.", "quiet"],
+  unclear: ["This browser did not say whether its doorbell is on.", "quiet"],
+};
+
+function drawBell(s, here) {
   const box = clear($("bell"));
-  box.append(el("p", "A notification with no details when something is waiting.", "quiet"));
-  for (const d of s.doorbells) { fact(box, "Doorbell " + d.id, d.service + ", since " + when(d.added)); }
+  box.append(el("p", "A notification with no details when something is waiting. It rings once when a request arrives and once more before the request ends.", "quiet"));
+  fact(box, "Quiet hours", s.quiet_hours ? s.quiet_hours.start + " to " + s.quiet_hours.end + ", " + s.quiet_hours.zone + (s.quiet_now ? " (now)" : "") : "none: it rings at any hour");
+  box.append(el("p", "In the quiet hours a request that can wait a day does not ring. It rings when they end. A request that cannot wait rings at any hour. Set them under Make a change.", "quiet"));
+  for (const d of s.doorbells) {
+    fact(box, "Doorbell " + d.id + (d.id === here.id ? " (this browser)" : ""), d.service + ", since " + when(d.added));
+  }
+  box.append(el("p", BELL_HERE[here.state][0], BELL_HERE[here.state][1]));
+  fact(box, "This browser last got a ring", here.last ? when(here.last) : "none noted yet");
+  if (!s.rings.length) { box.append(el("p", "The gate has sent no ring since it last started.", "quiet")); }
+  for (const r of s.rings.slice().reverse()) {
+    fact(box, "Ring sent " + when(r.at),
+      r.doorbells.map((d) => (r.doorbells.length > 1 ? d.id + ": " : "") + ringWords(d)).join("; "));
+  }
   box.append(button("Turn the doorbell on for this phone (approver)", async () => {
     if (!("serviceWorker" in navigator) || !("PushManager" in window)) { throw new Error("this browser has no notifications for web pages"); }
     if (await Notification.requestPermission() !== "granted") { throw new Error("notifications were not allowed"); }
@@ -511,7 +690,12 @@ function drawBell(s) {
     const key = await must("doorbell_key");
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromB64u(key.key) });
     await change("add_doorbell", { endpoint: sub.endpoint });
-    say("The doorbell is on.");
+    say("The doorbell is on. It rings once now, so you can see that it arrives.");
+    await draw();
+  }));
+  box.append(button("Ring once, as a test (approver)", async () => {
+    await change("ring_once", {});
+    say("A test ring was sent. It should arrive within a few seconds.");
     await draw();
   }));
 }
@@ -532,14 +716,15 @@ async function draw() {
   const verdict = await placeVerdict();
   const s = await must("view_status");
   setApprovers(s.approvers);
-  drawAlerts(s);
+  const here = await bellHere(s);
+  drawAlerts(s, here);
   drawSetup(s);
   drawHold(s);
   drawComparison(s);
   drawLists(s);
   drawChanges(s);
   drawUpdate(s);
-  drawBell(s);
+  drawBell(s, here);
   drawRecovery();
   await drawWaiting();
   await drawMoney(s);

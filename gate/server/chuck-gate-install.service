@@ -4,13 +4,35 @@
 # only root can write. No release, approved or not, ever supplies code that
 # root runs. This file too is copied to /etc/systemd/system once, at setup.
 # The installer has no network. NOT YET RUN ON A SERVER.
+#
+# It is started in two ways: by the watcher, when the gate leaves a request,
+# and once at every start of the server. At a start of the server it has
+# nothing to do, unless an earlier run was cut off (the server restarted
+# while the installer waited for a new release): then it finds its own note
+# and finishes that work, stepping back if the new release does not run. It
+# waits for what the gate waits for, so that it does not ask about a gate
+# that could not have started yet: the network, the clock, and the small
+# service that notes which server this is (it can take most of a minute when
+# the host's address does not answer, and the gate starts only after it; the
+# time the installer gives the gate must not run meanwhile). It is NOT
+# ordered before or after the gate: it asks the system about the gate, and
+# would wait for itself.
 [Unit]
 Description=Install an approved release of the Chuck gate
+After=network-online.target time-sync.target tailscaled.service chuck-gate-host.service
+Wants=network-online.target time-sync.target
+ConditionPathExists=/var/lib/chuck-gate-setup-done
 
 [Service]
 Type=oneshot
-# never left hanging on something the gate's user put in its way
-TimeoutStartSec=120
+# never left hanging on something the gate's user put in its way; long
+# enough for two starts of the gate (the new release, and the one before if
+# the new one does not start). One restart is given 180 seconds in
+# install.json: up to 15 for the old gate to stop, up to 60 for the small
+# service before the gate (the system tries it again whenever the gate is
+# started, and it can take most of a minute when the host's address does
+# not answer), and the gate's own 90.
+TimeoutStartSec=420
 User=root
 WorkingDirectory=/opt/chuck-gate/installer
 ExecStart=/usr/bin/python3 -s -B -m chuck_gate.installer /etc/chuck-gate/install.json
@@ -34,3 +56,6 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

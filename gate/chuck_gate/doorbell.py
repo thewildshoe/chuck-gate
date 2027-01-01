@@ -36,6 +36,7 @@ ENDPOINT_MAX = 1000
 TOKEN_SECONDS = 12 * 3600
 SEND_TIMEOUT = 15.0
 RING_GAP_SECONDS = 20.0
+RINGS_KEPT = 5      # the last rings and what became of them, for the page
 
 
 def endpoint_ok(endpoint) -> bool:
@@ -62,11 +63,24 @@ class Doorbell:
         self._failed: dict = {}     # doorbell -> the hour its last failure was logged
         self._last_ring = None      # when the bells were last rung
         self._ring_owed = False     # a ring that came too soon after it
+        # What became of the last rings: kept in memory only and shown on the
+        # page. An accepted ring writes no log line (a program that asks all
+        # the time must not fill the log), so without this nobody could tell
+        # a ring that was sent from one that was not. Found at the server trial.
+        self._rings: list[dict] = []
+        self._rings_lock = threading.Lock()
+        self._key_lock = threading.Lock()
         gate.db.executescript(SCHEMA)
 
     def _key(self):
         """The signing key for the doorbell, made the first time it is needed.
-        It can ring the bell and nothing else."""
+        It can ring the bell and nothing else. One at a time: a ring is sent
+        from its own thread, and two that both found no key would both make
+        one."""
+        with self._key_lock:
+            return self._key_unlocked()
+
+    def _key_unlocked(self):
         try:
             st = os.stat(self.key_path)
         except FileNotFoundError:
@@ -144,7 +158,10 @@ class Doorbell:
             return
         if not bells:
             return
-        t = threading.Thread(target=self._send, args=(bells,), daemon=True)
+        record = {"at": self.g.clock(), "doorbells": {b[0]: ("sending", None) for b in bells}}
+        with self._rings_lock:
+            self._rings = (self._rings + [record])[-RINGS_KEPT:]
+        t = threading.Thread(target=self._send, args=(bells, record), daemon=True)
         self._threads = [x for x in self._threads if x.is_alive()] + [t]
         t.start()
 
@@ -153,20 +170,41 @@ class Doorbell:
         if self._ring_owed and self.g.monotonic() - self._last_ring >= RING_GAP_SECONDS:
             self.ring()
 
-    def _send(self, bells):
+    def recent(self) -> list[dict]:
+        """The last rings, oldest first, and for each doorbell what the
+        notification service answered: accepted, refused (with its number),
+        gone (the phone's browser dropped the doorbell), not_reached, not_sent,
+        or sending. Never an address."""
+        with self._rings_lock:
+            return [{"at": r["at"], "doorbells": [
+                {"id": bell_id, "result": result, "detail": detail}
+                for bell_id, (result, detail) in r["doorbells"].items()]} for r in self._rings]
+
+    def _became(self, record, bell_id, result, detail=None):
+        with self._rings_lock:
+            record["doorbells"][bell_id] = (result, detail)
+
+    def _send(self, bells, record):
         try:
             key = self._key()
             public = self.public_key()
-        except Exception:
+        except Exception as e:
+            for bell_id, _ in bells:
+                self._became(record, bell_id, "not_sent", type(e).__name__)
             return
         for bell_id, endpoint in bells:
-            headers = {"TTL": "900", "Urgency": "high", "Content-Length": "0",
-                       "Authorization": f"vapid t={self._token(key, endpoint)}, k={public}"}
             try:
+                headers = {"TTL": "900", "Urgency": "high", "Content-Length": "0",
+                           "Authorization": f"vapid t={self._token(key, endpoint)}, k={public}"}
                 status, _ = self.transport("POST", endpoint, headers, None, SEND_TIMEOUT)
             except Exception as e:
+                self._became(record, bell_id, "not_reached", type(e).__name__)
                 self._not_delivered(bell_id, type(e).__name__)
                 continue
+            if not isinstance(status, int) or isinstance(status, bool):
+                status = 0
+            self._became(record, bell_id, "accepted" if 200 <= status < 300 else
+                         "gone" if status in (404, 410) else "refused", status)
             if not 200 <= status < 300 and status not in (404, 410):
                 self._not_delivered(bell_id, status)
             if status in (404, 410):

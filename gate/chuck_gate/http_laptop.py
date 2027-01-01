@@ -82,10 +82,25 @@ class _Door(ThreadingHTTPServer):
 
     def __init__(self, *args):
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        # The port the gate's own question at start comes from, while it is
+        # asked (serve.own_page_answers). That one caller takes none of the
+        # places, so callers who fill them cannot keep the gate from seeing
+        # that it is up.
+        self.own_caller_port: int | None = None
+        self._beside = set()
         super().__init__(*args)
 
+    def _is_own_caller(self, client_address) -> bool:
+        # from this machine itself: its own address, or the one it listens on
+        port = self.own_caller_port
+        return port is not None and client_address[1] == port and client_address[0] in (
+            "127.0.0.1", "::1", "::ffff:127.0.0.1", self.server_address[0])
+
     def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
+        if self._is_own_caller(client_address):
+            self.own_caller_port = None         # one connection, once
+            self._beside.add(client_address)
+        elif not self._slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
         try:
@@ -94,11 +109,17 @@ class _Door(ThreadingHTTPServer):
             # No thread could be started for this caller (the service's limit
             # on tasks, say): its place at the door is given back, or sixteen
             # such moments would shut the door until the gate is restarted.
-            self._slots.release()
+            if client_address in self._beside:
+                self._beside.discard(client_address)
+            else:
+                self._slots.release()
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._slots.release()
+            if client_address in self._beside:
+                self._beside.discard(client_address)
+            else:
+                self._slots.release()

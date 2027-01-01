@@ -6,9 +6,17 @@
   "after_install": [
     [
       "/usr/bin/systemctl",
-      "--no-block",
       "restart",
       "chuck-gate.service"
     ]
-  ]
+  ],
+  "is_started": [
+    [
+      "/usr/bin/systemctl",
+      "start",
+      "chuck-gate.service"
+    ]
+  ],
+  "step_back": true,
+  "restart_seconds": 180
 }

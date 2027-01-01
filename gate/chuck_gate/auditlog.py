@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass
 
@@ -11,6 +12,14 @@ from .errors import LogUnavailable
 from .util import fsync_dir
 
 ZERO = "0" * 64
+# No line the gate writes comes near this (a line holds codes, names and
+# numbers, never the text of a request). A longer one is not read into
+# memory at start: the log counts as damaged.
+MAX_LINE_BYTES = 1 << 20
+
+
+def _not_a_number(word):
+    raise ValueError(word)      # NaN, Infinity: no line of the gate holds them
 
 
 def _line_hash(line: bytes) -> str:
@@ -24,6 +33,7 @@ class VerifyResult:
     head: str
     broken_line: int | None = None  # 1-based line number in the file
     reason: str | None = None
+    last_ts: float = 0.0            # the latest time any line carries
 
 
 def verify_file(path: str, expected_head: str | None = None,
@@ -31,39 +41,67 @@ def verify_file(path: str, expected_head: str | None = None,
     """Check the whole chain. Names the first broken line. `expected_head` and
     `expected_lines` are a fingerprint and count saved elsewhere (for example
     in the phone's browser); the log may have grown past them, never shrunk."""
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        f = open(os.devnull, "rb")
+    # Read line by line: what this needs in memory is one line, however long
+    # the log has grown (review of 2026-12-31, part two, N3).
+    with f:
+        return _verify(f, expected_head, expected_lines)
+
+
+def _verify(f, expected_head, expected_lines) -> VerifyResult:
     prev = ZERO
     count = 0
+    last_ts = 0.0
     seen_expected = expected_head is None or expected_head == ZERO
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except FileNotFoundError:
-        data = b""
-    if data and not data.endswith(b"\n"):
-        lines = data.split(b"\n")
-        return VerifyResult(False, len(lines) - 1, prev, len(lines), "last line is cut off")
-    for raw in data.split(b"\n")[:-1] if data else []:
+    size = f.seek(0, os.SEEK_END)
+    if size:
+        f.seek(size - 1)
+        if f.read(1) != b"\n":
+            # said before anything else is looked at, as it always was
+            f.seek(0)
+            whole = sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
+            return VerifyResult(False, whole, prev, whole + 1, "last line is cut off")
+    f.seek(0)
+    while True:
+        raw = f.readline(MAX_LINE_BYTES + 1)
+        if not raw:
+            break
         count += 1
+        if not raw.endswith(b"\n"):     # the file ends with a newline: looked at above
+            return VerifyResult(False, count - 1, prev, count,
+                                "line is too long to be a log record")
+        raw = raw[:-1]
         try:
-            rec = json.loads(raw)
+            rec = json.loads(raw, parse_constant=_not_a_number)
             if type(rec["seq"]) is not int or isinstance(rec["ts"], bool) or \
                     not isinstance(rec["ts"], (int, float)) or \
+                    not math.isfinite(rec["ts"]) or \
                     not isinstance(rec["kind"], str) or not isinstance(rec["data"], dict):
                 raise ValueError
             ok_shape = rec["seq"] == count and rec["prev"] == prev
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            # RecursionError: a line nested deeper than the reader goes. It
+            # is a damaged log like any other, and not a gate that cannot
+            # start (second outside review of 2026-12-31, part 4, finding 2).
             return VerifyResult(False, count - 1, prev, count, "line is not a log record")
         if not ok_shape:
             return VerifyResult(False, count - 1, prev, count,
                                 "line does not follow the line before it")
         prev = _line_hash(raw)
+        try:
+            last_ts = max(last_ts, float(rec["ts"]))
+        except OverflowError:           # a whole number too large to be a time
+            pass
         if expected_head is not None and prev == expected_head and \
                 (expected_lines is None or expected_lines == count):
             seen_expected = True
     if not seen_expected:
         return VerifyResult(False, count, prev, None,
                             "the saved fingerprint is not in this log (lines removed or replaced)")
-    return VerifyResult(True, count, prev)
+    return VerifyResult(True, count, prev, last_ts=last_ts)
 
 
 WITHHELD = "[key withheld]"
@@ -105,9 +143,7 @@ class AuditLog:
             return
         self.seq, self.head = res.lines, res.head
         # the latest time any line carries, wherever in the log it is
-        with open(self.path, "rb") if res.lines else open(os.devnull, "rb") as f:
-            for raw in f:
-                self.last_ts = max(self.last_ts, float(json.loads(raw)["ts"]))
+        self.last_ts = res.last_ts
 
     def _cut_unfinished_tail(self) -> int:
         """A power loss while a line was being written leaves half a line at
@@ -116,12 +152,24 @@ class AuditLog:
         touched, and the saved fingerprint is still checked afterwards."""
         try:
             with open(self.path, "rb") as f:
-                data = f.read()
+                size = f.seek(0, os.SEEK_END)
+                # looked for from the end, a piece at a time: the whole log
+                # is never held in memory
+                keep, at = 0, size
+                while at and not keep:
+                    step = min(at, 1 << 16)
+                    at -= step
+                    f.seek(at)
+                    piece = f.read(step)
+                    if at + step == size and piece.endswith(b"\n"):
+                        return 0
+                    found = piece.rfind(b"\n")
+                    if found >= 0:
+                        keep = at + found + 1
         except (FileNotFoundError, IsADirectoryError):
             return 0
-        if not data or data.endswith(b"\n"):
+        if not size:
             return 0
-        keep = data.rfind(b"\n") + 1
         try:
             with open(self.path, "r+b") as f:
                 f.truncate(keep)
@@ -129,7 +177,7 @@ class AuditLog:
                 os.fsync(f.fileno())
         except OSError:
             return 0
-        return len(data) - keep
+        return size - keep
 
     def check_saved_head(self, saved_head: str, saved_lines: int):
         """Called at start with the head the gate last saved in its own state."""
@@ -150,6 +198,10 @@ class AuditLog:
         rec = {"seq": self.seq + 1, "ts": round(float(self.clock()), 3), "kind": kind,
                "prev": self.head, "data": _withhold(data, forms) if forms else data}
         line = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode()
+        if len(line) > MAX_LINE_BYTES:
+            # never written: at the next start the reader would call the
+            # whole log damaged over it
+            raise LogUnavailable("line too long for the log")
         new_file = not os.path.exists(self.path)
         try:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -205,13 +257,41 @@ class AuditLog:
             pass
         return None
 
+    def last_lines(self, count: int, reach: int = 512 * 1024) -> list[dict]:
+        """The last `count` lines, read from the end of the file: the cost
+        does not grow with the log."""
+        try:
+            with open(self.path, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                start = max(0, size - reach)
+                f.seek(start)
+                pieces = f.read().split(b"\n")
+        except FileNotFoundError:
+            return []
+        if start:
+            pieces = pieces[1:]         # the first piece began in the middle of a line
+        out = []
+        for raw in [p for p in pieces if p.strip()][-count:]:
+            try:
+                out.append(json.loads(raw, parse_constant=_not_a_number))
+            except (ValueError, RecursionError):
+                pass
+        return out
+
     def read_lines(self, after_seq: int = 0, limit: int = 500) -> list[dict]:
         out = []
         try:
             with open(self.path, "rb") as f:
-                for raw in f:
-                    rec = json.loads(raw)
-                    if rec["seq"] > after_seq:
+                while True:
+                    raw = f.readline(MAX_LINE_BYTES + 1)
+                    if not raw:
+                        break
+                    try:
+                        rec = json.loads(raw, parse_constant=_not_a_number)
+                        wanted = rec["seq"] > after_seq
+                    except (ValueError, KeyError, TypeError, RecursionError):
+                        break           # a damaged log is read up to the damage
+                    if wanted:
                         out.append(rec)
                         if len(out) >= limit:
                             break

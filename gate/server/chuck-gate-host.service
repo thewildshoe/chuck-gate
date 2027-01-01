@@ -1,0 +1,64 @@
+# Tells the gate which server this is, once at every start of the server and
+# before the gate starts. A copy of the disk that is started as a new server
+# (a restore) carries the gate's data, and the gate compares what is written
+# here with what it saw last: another server means ON HOLD, however short the
+# gap. The gate cannot write this file, and it is kept away from the address
+# asked here.
+#
+# THIS FILE IS TIED TO THE HOST. It asks Google's "metadata" address for the
+# server's number, which is new for every server that is created, also one
+# created again under the same name. On another host this one line changes.
+# Like the other service files it is copied to /etc/systemd/system once, at
+# setup. NOT YET RUN ON A SERVER.
+[Unit]
+Description=Note which server the Chuck gate runs on
+After=network-online.target
+Wants=network-online.target
+Before=chuck-gate.service
+ConditionPathExists=/var/lib/chuck-gate-setup-done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Not root and not the gate's user: a user of its own that the system makes
+# up for as long as this service counts as started, and that owns nothing
+# but the folder below. The gate can read the file and cannot write it.
+DynamicUser=yes
+RuntimeDirectory=chuck-gate-host
+RuntimeDirectoryMode=0755
+UMask=0022
+# A service of this kind has no time limit of its own. The seven tries below
+# end after 47 seconds at most; this is the stop behind them.
+TimeoutStartSec=60
+# Written under another name first, so that the gate never reads half an
+# answer. Every kind of failure is tried again, also "network unreachable"
+# in the first moments after a start: one early failure would otherwise put
+# a healthy gate on hold.
+ExecStart=/usr/bin/curl -fsS --max-time 5 --retry 6 --retry-delay 2 --retry-all-errors -H "Metadata-Flavor: Google" -o /run/chuck-gate-host/id.new http://169.254.169.254/computeMetadata/v1/instance/id
+ExecStart=/usr/bin/mv -f /run/chuck-gate-host/id.new /run/chuck-gate-host/id
+
+# No capabilities; nothing writable but its own folder under /run and a
+# /tmp of its own that nobody else sees; no network but the one address above
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=169.254.169.254
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from .errors import OperationListError, Refused
 
 FIELD_TYPES = {"model", "string", "int", "number", "bool", "array", "object"}
+# How long a request for this operation waits for the owner's approval: "long"
+# (a day) or "short" (minutes, for what only makes sense at the moment it is
+# asked, such as a trade). Fixed here, per operation. The app cannot choose it.
+APPROVAL_WAITS = ("long", "short")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
 _PATH = re.compile(r"^/[A-Za-z0-9._~/:-]*$")
 
@@ -38,6 +42,7 @@ class Operation:
     extra_headers: dict = field(default_factory=dict)
     sized_units: dict = field(default_factory=dict)
     max_in_flight: int = 1
+    approval_wait: str = "short"
 
     @property
     def url(self) -> str:
@@ -143,10 +148,17 @@ class OperationList:
                             f"operation {name}: the answer has no place to read unit {unit}")
             if not _pos_int(o.get("max_in_flight", 1)):
                 raise OperationListError(f"operation {name}: bad max_in_flight")
+            wait = o.get("approval_wait")
+            if not isinstance(wait, str) or wait not in APPROVAL_WAITS:
+                # never a default: a trade that waits a day by oversight would
+                # run long after it made sense
+                raise OperationListError(
+                    f"operation {name}: does not say how long its requests wait for "
+                    f"approval (approval_wait: long or short)")
             self.operations[name] = Operation(
                 name, prov, o["method"], o["path"], dict(o["fields"]), models,
                 o["max_bytes"], dict(max_units), dict(usage), dict(o.get("headers", {})),
-                dict(sized), o.get("max_in_flight", 1))
+                dict(sized), o.get("max_in_flight", 1), wait)
 
     def _check_fields(self, name: str, fields: dict, max_units: dict, limited: set, depth: int):
         if depth > 4:
