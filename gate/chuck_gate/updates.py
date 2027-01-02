@@ -303,14 +303,25 @@ class Updates:
 
     def go_back(self) -> dict:
         """Back to the release from before. When the installed files are not
-        the approved release at all (an installer that answered too late, or
-        a program swapped without the owner), "back" is the approved release:
-        the installer still keeps it as the one from before."""
+        the approved release at all (an installer that answered too late, a
+        program swapped without the owner, or a step back after the new
+        release had already been written down as approved), "back" is the
+        approved release.
+
+        In that state the installer is asked to INSTALL it, not to "go back"
+        to it. The installer takes "go back" only for the one release it
+        keeps as the one from before, and after a step back that is another
+        one: the request was refused and the page's button led nowhere
+        (review of 2026-12-31, part three, T1). The installer still has its
+        own checked folder of every release it installed since its last good
+        run, and for an install it checks that folder's fingerprint again.
+        If the folder is gone, the installer says so, and the owner fetches
+        the release again."""
         approved = self.g._meta("approved_release")
         if self.installed and approved and self.installed != approved:
-            previous = approved
-        else:
-            previous = self.g._meta("previous_release")
+            self._ask_installer("install", approved)
+            return {"fingerprint": approved}
+        previous = self.g._meta("previous_release")
         if not previous:
             raise Refused("no_previous_release")
         self._ask_installer("go_back", previous)

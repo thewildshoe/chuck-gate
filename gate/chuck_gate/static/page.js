@@ -20,9 +20,21 @@ function fact(parent, name, value, cls) {
 function button(text, onClick, cls) {
   const b = el("button", text, cls);
   b.type = "button";
+  let note = null;
   b.addEventListener("click", async () => {
     b.disabled = true;
-    try { await onClick(); } catch (e) { say("Not done: " + problem(e)); }
+    if (note) { note.remove(); note = null; }
+    try { await onClick(); } catch (e) {
+      const words = "Not done: " + problem(e);
+      say(words);
+      // Said beside the button too. The message line is at the top of a long
+      // page: on a phone a button far down looked as if it did nothing.
+      if (b.isConnected) {
+        note = el("p", words, "failed");
+        note.setAttribute("role", "alert");
+        b.after(note);
+      }
+    }
     b.disabled = false;
   });
   return b;
@@ -62,6 +74,9 @@ function whole(text) {
   if (!/^\s*\d{1,12}\s*$/.test(text)) { throw new Error("write a whole number, digits only"); }
   return Number(text);
 }
+function megabytes(bytes) {
+  return bytes === null || bytes === undefined ? "-" : (bytes / 1048576).toFixed(1) + " MB";
+}
 function when(seconds) {
   return seconds ? new Date(seconds * 1000).toLocaleString() : "-";
 }
@@ -80,6 +95,29 @@ async function must(name, args) {
   const out = await ask(name, args);
   if (!out.ok) { const e = new Error(out.error); e.gate = "the gate said " + out.error; throw e; }
   return out;
+}
+
+// ---- a new release brings a new page ---------------------------------------
+// An open tab keeps running the script it was loaded with, and "Refresh"
+// only fetches numbers. So the page notes which release the gate ran when
+// the page was loaded, and loads itself again when the gate runs another.
+let pageRelease = null;       // the release this script came from, once known
+let loadedBlind = false;      // the gate did not answer before that was known
+let updateExpected = false;   // an update or a "go back" is on its way
+function pageIsOld(s) {
+  const now = s.release && s.release.installed;
+  if (!now) { return false; }
+  if (pageRelease === null) {
+    // The gate gave no answer when this page was loaded (it was restarting,
+    // say): which release the script came from is not known. Load once more.
+    if (loadedBlind) { return true; }
+    pageRelease = now;
+  }
+  return now !== pageRelease;
+}
+function loadPageAgain() {
+  say("The gate runs another release now. Loading its page ...");
+  location.reload();
 }
 
 // ---- the approver (a passkey) ---------------------------------------------
@@ -141,17 +179,27 @@ function savedPlace() {
     return p && typeof p.lines === "number" ? p : null;
   } catch (e) { return null; }
 }
+// The number of the last part of the log this phone has seen removed. Kept
+// beside the place and not inside it: a release from before the parts reads
+// the place as it is and would refuse a field it does not know.
+function seenRemoved() {
+  const n = Number(localStorage.getItem("gate-removed"));
+  return Number.isInteger(n) && n >= 0 && localStorage.getItem("gate-removed") !== null ? n : null;
+}
 // Asked before anything is drawn, so a hold it causes is shown at once.
 async function placeVerdict() {
   const saved = savedPlace();
   if (!saved) { return null; }
   let out;
   try {
-    out = await ask("check_saved_place", saved);
+    const seen = seenRemoved();
+    out = await ask("check_saved_place", seen === null ? saved
+      : { epoch: saved.epoch, lines: saved.lines, fingerprint: saved.fingerprint, removed_through: seen });
   } catch (e) { return "not_compared"; }
   if (out.ok && out.verdict === "gate_in_setup") {
     // a rebuilt gate: the place is the old gate's, and means nothing here
     localStorage.removeItem("gate-place");
+    localStorage.removeItem("gate-removed");
     return null;
   }
   // No answer is not "the same log": the saved place is kept as it is.
@@ -164,10 +212,12 @@ function holdReasons(hold) {
 function showPlace(status, verdict) {
   const box = clear($("log"));
   let saved = savedPlace();
-  if (verdict === "log_is_behind" || verdict === "log_differs") {
+  if (verdict === "log_is_behind" || verdict === "log_differs" || verdict === "parts_removed_unseen") {
     // the saved place is the evidence: it is kept until the gate has resumed
     box.append(el("p", verdict === "log_is_behind"
       ? "This phone has seen a later place in the log than the gate has now. The gate was probably restored from a backup. It is on hold."
+      : verdict === "parts_removed_unseen"
+      ? "Older parts of the gate's log are gone, and this phone did not see them removed. If you removed them with another phone or browser, that is the reason. If not, someone changed the gate's own files. The gate is on hold."
       : "The gate's log is not the log this phone saw before. The gate is on hold.", "card alert"));
   } else if (verdict === "not_compared" && saved) {
     box.append(el("p", "The gate did not compare its log with the place saved in this phone. The saved place is kept. Press Refresh to try again.", "card alert"));
@@ -177,10 +227,36 @@ function showPlace(status, verdict) {
     // evidence, and stays until the gate has resumed.
     box.append(el("p", "The gate is on hold: the place saved in this phone is kept as it is until the gate has resumed.", "quiet"));
   } else {
+    if (verdict === "saved_before_last_resume") {
+      // the phone that resumes the gate drops its saved place, so this is another one
+      box.append(el("p", "The gate was resumed since this phone last looked. If that was you, with another phone or browser, all is well. If not, someone changed the gate's own files. The place is saved anew.", "card"));
+    }
+    if (verdict === "place_removed") {
+      box.append(el("p", "The place saved in this phone lay in an older part of the log that was removed on your decision. It could not be compared. The place is saved anew.", "card"));
+    }
     saved = { epoch: status.log_epoch, lines: status.log_lines, fingerprint: status.log_fingerprint };
     localStorage.setItem("gate-place", JSON.stringify(saved));
+    if (status.log_parts) { localStorage.setItem("gate-removed", String(status.log_parts.removed_through)); }
   }
   fact(box, "Lines in the log", status.log_lines);
+  const parts = status.log_parts;
+  if (parts && (parts.older || parts.removed_through)) {
+    // the log is kept in parts: a start checks the newest, the older ones afterwards
+    fact(box, "Parts of the log", "part " + parts.newest + " is being written; " + parts.older + " older kept" +
+      (parts.removed_through ? "; parts up to " + parts.removed_through + " were removed on your decision" : ""));
+    fact(box, "Older parts checked since the gate started",
+      parts.not_yet_checked ? (parts.older - parts.not_yet_checked) + " of " + parts.older + ": the rest is NOT YET CHECKED, one more about every half minute" : "all " + parts.older);
+  }
+  if (parts && parts.oldest && parts.oldest.length) {
+    // the oldest parts, one by one: these are the ones that can be removed to free disk space
+    const list = el("div", null, "quiet");
+    for (const p of parts.oldest) {
+      fact(list, "Part " + p.part + ", from " + when(p.from), p.lines + " lines, " + megabytes(p.bytes) + (p.checked ? "" : ", not yet checked"));
+    }
+    if (parts.older > parts.oldest.length) { list.append(el("p", "... and " + (parts.older - parts.oldest.length) + " newer ones.")); }
+    box.append(list);
+  }
+  if (parts && parts.problem) { box.append(el("p", "The gate could not begin a new part of its log (" + parts.problem + "). It tries again by itself.", "card alert")); }
   fact(box, "Place saved in this phone", saved.lines + " lines");
   fact(box, "Its fingerprint", saved.fingerprint, "mono");
   const lines = el("div");
@@ -314,6 +390,7 @@ function drawHold(s) {
     const resumed = await change("resume_gate", { lists_checked: checked.checked, used_recovery_code: used.checked });
     if (resumed.ended_waiting) { say(resumed.ended_waiting + " requests that waited for approval were ended. The apps ask again."); }
     localStorage.removeItem("gate-place");
+    localStorage.removeItem("gate-removed");
     say("The gate has resumed.");
     await draw();
   }, "yes"));
@@ -423,6 +500,9 @@ function drawComparison(s) {
     if (c.key_changed_since) {
       card.append(el("p", "The key was changed. No paid call is made at " + c.provider + " until its figure is typed in once more: a new key may belong to another account.", "quiet"));
     }
+    if (c.new_account_since) {
+      card.append(el("p", "A key of a new account was entered on " + when(c.new_account_since) + ". In the month of that change, the figure of the new account is compared with what the gate spent since then.", "quiet"));
+    }
     fact(card, "Last typed", c.typed_at ? dollars(c.typed_micro) + " on " + when(c.typed_at) : "never");
     if (c.typed_at) { fact(card, "The gate counted then", dollars(c.gate_micro_then)); }
     const figure = input("Provider's figure for this month", "text", card);
@@ -433,6 +513,23 @@ function drawComparison(s) {
       await draw();
     }));
     box.append(card);
+    if (c.old_account) {
+      // asked once after the key of a new account was entered
+      const ocard = el("div", null, "card alert");
+      ocard.append(el("h3", c.provider + ", the OLD account's last figure for " + c.old_account.month + (c.old_account.taken_now ? " (due)" : " (from " + when(c.old_account.taken_from) + ")")));
+      ocard.append(el("p", "Open the usage page of the account that the key before belonged to, and type what it shows for " + c.old_account.month + ". Higher than what the gate spent there: someone else used the old key. The difference is then counted at once against the total cap, and nothing is stopped, because the gate no longer uses that account. Asked once: type it with care.", "quiet"));
+      if (!c.old_account.taken_now) {
+        ocard.append(el("p", "Taken from " + when(c.old_account.taken_from) + ", a day after the key change: until then the old account's usage page may still be filling in.", "quiet"));
+      }
+      const oldFigure = input("Old account's figure for " + c.old_account.month, "text", ocard);
+      ocard.append(button("Enter (approver)", async () => {
+        const out = await change("enter_old_account_figure", { provider: c.provider, micro: micro(oldFigure.value) });
+        say(out.counted_micro ? "Higher than the gate's count for the old account (" + dollars(out.gate_micro) + ") by " + dollars(out.difference_micro) + ": counted against the total cap. Cancel the old key at the provider if it still works."
+          : "In line with the gate's count for the old account (" + dollars(out.gate_micro) + ").");
+        await draw();
+      }));
+      box.append(ocard);
+    }
     const last = c.last_month;
     if (last) {
       // the weekly comparison sees the running month only: a month's last days
@@ -443,6 +540,9 @@ function drawComparison(s) {
       if (last.typed_at) { fact(lcard, "The gate counted for that month", dollars(last.gate_micro_then)); }
       if (last.lifts_stop) {
         lcard.append(el("p", "Spending at " + c.provider + " is stopped over " + last.month + ". Only that month's final figure settles it: in line with the gate's count, it lifts the stop; higher, the difference is counted when you resume the provider. A figure typed wrongly can be typed again here.", "quiet"));
+      }
+      if (last.of_old_account) {
+        lcard.append(el("p", "That month ended before the key of the new account was entered: its final figure stands on the OLD account's usage page.", "quiet"));
       }
       if (!last.taken_now) {
         lcard.append(el("p", "Taken from the second day of the month (UTC): on the first, the provider's page may still be filling in.", "quiet"));
@@ -508,7 +608,7 @@ const CHANGES = {
   ungrant: ["Stop an app using an operation", [["app", "text", "App name"], ["operation", "text", "Operation"]]],
   set_budget: ["Set an app's budget", [["app", "text", "App name"], ["per_call", "money", "Per call, without asking"], ["daily", "money", "Per day"], ["monthly", "money", "Per month"]]],
   set_total_cap: ["Set the total cap", [["micro", "money", "Total cap"]]],
-  set_key: ["Enter a provider key", [["provider", "provider", "Provider"], ["key", "secret", "Key"]]],
+  set_key: ["Enter a provider key", [["provider", "provider", "Provider"], ["key", "secret", "Key"], ["same_account", "account", "Does this key belong to the same account at the provider as the key before it? A new account is compared from nothing, and the old account's last figure is asked for once"]]],
   add_standing_approval: ["Standing approval for private data (takes the place of the one this app has for the operation)", [["app", "text", "App name"], ["operation", "text", "Operation"], ["max_bytes", "int", "Largest size of one call, in bytes"], ["daily_bytes", "int", "Most in one day, in bytes"], ["days", "int", "Ends after how many days"]]],
   resume_app: ["Lift the pause of an app", [["app", "text", "App name"]]],
   cancel_standing_approval: ["Cancel a standing approval", [["standing_id", "text", "Its id"]]],
@@ -522,6 +622,7 @@ const CHANGES = {
   remove_doorbell: ["Remove a doorbell", [["doorbell_id", "text", "Its id"]]],
   set_quiet_hours: ["Set the quiet hours (requests that can wait a day do not ring then)", [["start", "text", "From, as 23:00"], ["end", "text", "Until, as 08:00"], ["time_zone", "text", "Your time zone, as Europe/Paris"]]],
   no_quiet_hours: ["No quiet hours: ring at any hour", []],
+  remove_old_log: ["Free disk space: remove the oldest parts of the log", [["through", "int", "Remove every part up to and including part number (see the list under The log). Their lines, the request texts kept with them, and the stored results from that time are gone for good. A result the laptop has not collected yet is kept for 7 days"]]],
 };
 
 function drawChanges(s) {
@@ -551,10 +652,11 @@ function drawChanges(s) {
         l.append(sel);
         form.append(l);
         read.push(() => [name, sel.value]);
-      } else if (type === "yesno" || type === "choice" || type === "approver") {
+      } else if (type === "yesno" || type === "choice" || type === "approver" || type === "account") {
         const l = el("label", labelText);
         const sel = el("select");
         const options = type === "approver" ? s.approvers.map((a) => [a.id, a.id.slice(0, 12) + "... (" + a.source + ")"])
+          : type === "account" ? [["", "(this provider's first key)"], ["yes", "Yes, the same account"], ["no", "No, a new account"]]
           : (type === "choice" ? [["", "(existing app)"]] : []).concat([["yes", "Yes"], ["no", "No"]]);
         for (const [value, text] of options) { const o = el("option", text); o.value = value; sel.append(o); }
         l.append(sel);
@@ -573,6 +675,11 @@ function drawChanges(s) {
       clear(form);
       clear(result);
       result.append(el("p", "Done.", "card"));
+      if (pick.value === "set_key") {
+        result.append(el("p", out.new_account
+          ? "A new account. No paid call is made until you type its figure under Weekly comparison; it is compared from nothing. Under the same heading, type the OLD account's last figure once. If the old key may have leaked, cancel it at the provider."
+          : "No paid call is made at this provider until you type its figure under Weekly comparison."));
+      }
       if (out.pairing_code) {
         result.append(el("p", "Pairing code, works once, for ten minutes. Type it into the laptop command in the app's folder:"));
         result.append(el("p", out.pairing_code, "mono big"));
@@ -580,6 +687,11 @@ function drawChanges(s) {
       if (out.recovery_codes) { showCodes(result, out.recovery_codes); }
       if (out.standing_id) { result.append(el("p", "Standing approval id: " + out.standing_id + (out.replaced && out.replaced.length ? ". It took the place of the one before; what the app sent today stays counted." : ""))); }
       if (out.counted_micro !== undefined) { result.append(el("p", "Counted against the total cap: " + dollars(out.counted_micro))); }
+      if (out.removed_through !== undefined) {
+        // seen done on this phone, here and now
+        localStorage.setItem("gate-removed", String(out.removed_through));
+      }
+      if (out.removed_through !== undefined) { result.append(el("p", "Removed: the parts up to " + out.removed_through + " (" + out.removed_lines + " lines). Freed on the disk: " + megabytes(out.freed_bytes) + "." + (out.results_kept ? " Kept: " + out.results_kept + " stored result(s) the laptop has not collected yet." : ""))); }
       const fresh = await must("view_status");
       setApprovers(fresh.approvers);
     }, "yes"));
@@ -601,19 +713,22 @@ function drawUpdate(s) {
       (out.changed.join(", ") || "none") + "; added: " + (out.added.join(", ") || "none") + "; removed: " + (out.removed.join(", ") || "none") + "."));
     found.append(button("Install this release (approver)", async () => {
       await change("install_release", { fingerprint: out.fingerprint });
-      say("Approved. The gate restarts with the new release in about a minute.");
+      updateExpected = true;
+      say("Approved. The gate restarts with the new release in about a minute. This page then loads itself again.");
     }, "yes"));
   }));
   box.append(found);
   if (s.release.problem && s.release.approved && s.release.installed !== s.release.approved) {
     box.append(button("Go back to the release you approved (approver)", async () => {
       await change("go_back_release");
-      say("Approved. The gate restarts with the approved release in about a minute.");
+      updateExpected = true;
+      say("Approved. The gate restarts with the approved release in about a minute. This page then loads itself again.");
     }, "yes"));
   } else if (s.release.previous) {
     box.append(button("Go back to the release before (approver)", async () => {
       await change("go_back_release");
-      say("Approved. The gate restarts with the release before in about a minute.");
+      updateExpected = true;
+      say("Approved. The gate restarts with the release before in about a minute. This page then loads itself again.");
     }));
   }
 }
@@ -642,8 +757,7 @@ async function bellHere(s) {
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     if (sub) {
       // the gate's name for a doorbell: the start of the SHA-256 of its address
-      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sub.endpoint));
-      here.id = Array.from(new Uint8Array(hash).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+      here.id = await doorbellId(sub.endpoint);
       here.state = s.doorbells.some((d) => d.id === here.id) ? "on" : "unknown_to_gate";
     }
     if (Notification.permission === "denied") { here.state = "blocked"; }
@@ -656,6 +770,30 @@ async function bellHere(s) {
     here.state = "unclear";
   }
   return here;
+}
+
+// A doorbell is made for one gate's key. A browser that still holds one made
+// for another key (the server was set up anew at the same address) refuses to
+// make a new one, and the gate could never ring the old one. It is dropped
+// first. One made for this gate's key is kept: the browser hands it out again.
+async function doorbellId(endpoint) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+  return Array.from(new Uint8Array(hash).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function dropDoorbellOfAnotherGate(reg, gateKey) {
+  const old = await reg.pushManager.getSubscription();
+  if (!old) { return false; }
+  const madeFor = old.options && old.options.applicationServerKey ? toB64u(old.options.applicationServerKey) : null;
+  if (madeFor !== null) {
+    if (madeFor === toB64u(fromB64u(gateKey))) { return false; }
+  } else {
+    // the browser does not say which key it was made for: the gate's list decides
+    const s = await must("view_status");
+    const id = await doorbellId(old.endpoint);
+    if (s.doorbells.some((d) => d.id === id)) { return false; }
+  }
+  await old.unsubscribe();
+  return true;
 }
 
 const BELL_HERE = {
@@ -688,7 +826,14 @@ function drawBell(s, here) {
     const reg = await navigator.serviceWorker.register("/bell.js");
     await navigator.serviceWorker.ready;
     const key = await must("doorbell_key");
-    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromB64u(key.key) });
+    await dropDoorbellOfAnotherGate(reg, key.key);
+    let sub;
+    try {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromB64u(key.key) });
+    } catch (e) {
+      if (e && e.name === "InvalidStateError") { throw new Error("this browser still holds a doorbell made for another gate and did not let go of it. Clear this site's data in the browser's settings, open the page again and use this button once more"); }
+      throw e;
+    }
     await change("add_doorbell", { endpoint: sub.endpoint });
     say("The doorbell is on. It rings once now, so you can see that it arrives.");
     await draw();
@@ -713,8 +858,16 @@ function drawRecovery() {
 }
 
 async function draw() {
-  const verdict = await placeVerdict();
-  const s = await must("view_status");
+  let verdict, s;
+  try {
+    verdict = await placeVerdict();
+    s = await must("view_status");
+  } catch (e) {
+    if (pageRelease === null) { loadedBlind = true; }
+    throw e;
+  }
+  if (pageIsOld(s)) { loadPageAgain(); return; }
+  if (s.release.waiting_for_installer) { updateExpected = true; }
   setApprovers(s.approvers);
   const here = await bellHere(s);
   drawAlerts(s, here);
@@ -733,8 +886,21 @@ async function draw() {
 
 $("refresh").addEventListener("click", () => { draw().catch((e) => say("Could not load: " + problem(e))); });
 draw().catch((e) => say("Could not load: " + problem(e)));
+const LOOK_EVERY_MS = 20000;
 setInterval(() => {
+  if (updateExpected) {
+    // While the gate restarts it gives no answer: that is expected, and the
+    // next look comes in a moment.
+    ask("view_status").then((s) => {
+      if (!s.ok) { return; }
+      if (pageIsOld(s)) { loadPageAgain(); return; }
+      if (!s.release.waiting_for_installer) {
+        updateExpected = false;
+        say("The gate still runs the same release. Press Refresh to see what happened.");
+      }
+    }).catch(() => {});
+  }
   // not while the owner is reading a request's content: redrawing would close it
   if (document.querySelector("#waiting pre:not([hidden])")) { return; }
   drawWaiting().catch(() => {});
-}, 20000);
+}, LOOK_EVERY_MS);

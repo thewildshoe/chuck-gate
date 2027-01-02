@@ -21,8 +21,8 @@ import threading
 import time
 import urllib.parse
 
-from .auditlog import AuditLog
-from .budgets import Budgets
+from .auditlog import ZERO, AuditLog
+from .budgets import CALL_ID, Budgets
 from .doorbell import Doorbell
 from .errors import LogUnavailable, Refused
 from .keys import KeyFile
@@ -38,6 +38,15 @@ NOTE_MAX = 500
 LINES_PER_MINUTE_NO_TOKEN = 20
 LINES_PER_MINUTE_PER_APP = 60
 LINES_PER_MINUTE_PAGE = 60
+# A caller that goes on being refused for hours: after this many lines from
+# one source within an hour, further refusals are counted only, and one line
+# at the end of the hour says how many there were of each kind. Without it a
+# laptop that is taken over wrote about 88,000 lines a day per token just by
+# being refused (review of 2026-12-31, W1; stated limit 18 in THREATS.md).
+LINES_PER_HOUR_NO_TOKEN = 40
+LINES_PER_HOUR_PER_APP = 120
+LINES_PER_HOUR_PAGE = 120
+KINDS_IN_AN_HOURS_COUNT = 40    # more different refusal codes than this are summed as "other"
 CERTIFICATE_NOTICE_SECONDS = 14 * 86400
 
 SCHEMA = """
@@ -113,6 +122,15 @@ class _Result:
         return iter(self.rows)
 
 
+# Saved as the log's place while a part of the log is being closed: "no
+# place". A release from before the parts takes this value without looking
+# for it in the log, so it is not stuck if it is started in that moment.
+NO_PLACE = "0:" + ZERO
+# said on the page in place of the database's own words, which help nobody
+# there ("cannot rollback - no transaction is active" on a full disk)
+STATE_NOT_WRITTEN = "the gate could not save its state: the disk is probably full"
+
+
 class DB:
     """The gate's state. One connection, and every use of it holds the gate's
     lock, so two requests at once can never mix."""
@@ -149,7 +167,8 @@ class Gate:
                  install_result: str | None = None, certificate_end=None,
                  push_transport=None, doorbell_contact: str | None = None,
                  test_mode: bool = False, monotonic=time.monotonic,
-                 host_id_file: str | None = None):
+                 host_id_file: str | None = None,
+                 log_volume_lines: int | None = None, log_volume_bytes: int | None = None):
         """`page_origin` is the page's web address, for example
         https://name.example. Passkeys are tied to it, so it is chosen once.
         `setup_code` is needed only the first time a new gate starts.
@@ -164,6 +183,9 @@ class Gate:
         the name is, only whether it is the one it saw last."""
         self.host_id_file = host_id_file
         self.host_not_known = False
+        # when a part of the log is closed and the next begun (None: the log's own sizes)
+        self._log_volume = {k: v for k, v in (("volume_lines", log_volume_lines),
+                                              ("volume_bytes", log_volume_bytes)) if v}
         self.heartbeat_seconds, self.gap_seconds = heartbeat_seconds, gap_seconds
         # a clock that only counts running time, never set by anyone: beside
         # the real clock it shows when the real clock was moved
@@ -212,17 +234,43 @@ class Gate:
         self._minute = None
         self._lines_this_minute = {}
         self._not_listed = {}
+        self._hour = None
+        self._part_closed_for_room = False
+        self._lines_this_hour = {}
+        self._not_listed_this_hour = {}
+        self._counts_saved = False
         self.keys = KeyFile(os.path.join(data_dir, "keys.json"))
         self.db = DB(os.path.join(data_dir, "state.sqlite"), self.lock)
         self.db.executescript(SCHEMA)
-        self.log = AuditLog(os.path.join(data_dir, "log.jsonl"),
-                            os.path.join(data_dir, "bodies"), clock, self.keys.secret_forms)
-        saved = self._meta("log_at")
+        # The place saved after the last line goes in with the log, which
+        # reads its newest part once (it was read twice: once to load it,
+        # once against this place).
+        saved, closing = self._meta("log_at"), self._meta("log_at_closing")
+        # While a part is closed the real place waits under a second name
+        # (see _close_part). It counts only as long as the first says "no
+        # place": a release from before the parts, started in between, has
+        # saved its own place since and knows nothing of the second name.
+        self._closing_mark = closing is not None
+        if saved == NO_PLACE and closing is not None:
+            saved = closing
         if saved is not None:
             lines, head = saved.split(":")
-            self.log.check_saved_head(head, int(lines))
+            saved = (int(lines), head)
+        self.log = AuditLog(os.path.join(data_dir, "log.jsonl"),
+                            os.path.join(data_dir, "bodies"), clock, self.keys.secret_forms,
+                            saved=saved,
+                            removed_through=int(self._meta("log_removed_through", 0)),
+                            damaged_part=int(self._meta("log_damaged_part", 0)) or None,
+                            **self._log_volume)
+        if self.log.broken is None and self._meta("log_damaged_part") is not None:
+            # the part named there is sound again, or is no longer kept
+            self.db.execute("DELETE FROM meta WHERE key='log_damaged_part'")
         program_dir, fetcher, install_result, push_transport, contact = self._start_options
         self.budgets = Budgets(self)
+        # A mark made anew at every start, kept in memory and written nowhere:
+        # a gate put back from a copy, or built anew, cannot have the mark of
+        # the gate a call was first sent to (see LaptopDoor._call).
+        self.mark = secrets.token_hex(16)
         self.laptop = LaptopDoor(self)
         self.phone = Phone(self, setup_code)
         self.push = Doorbell(self, push_transport, contact)
@@ -254,6 +302,7 @@ class Gate:
         for ledger_id in unclear:
             self._owe("moved_to_review", ledger=ledger_id,
                       why="the gate stopped while this call was running")
+        self._counts_of_a_stopped_hour()
         self._write_owed()
         self.updates.check_at_start()
         self._last_heartbeat = self.clock()
@@ -355,13 +404,98 @@ class Gate:
         fault = None
         for step in (self._check_clock_jump, self.phone.expire_waiting, self._flush_not_listed,
                      self._heartbeat, self.phone.upkeep, self.updates.read_result,
-                     self.push.ring_again):
+                     self.push.ring_again, self._log_upkeep,
+                     self.budgets.forget_old_outcomes):
             try:
                 step()
             except Exception as e:
                 fault = fault or e
         if fault is not None:
             raise fault
+
+    def _log_upkeep(self):
+        """The log's parts: begin a new one when the newest is full, and
+        check one older part that has not been checked since this start.
+
+        A new part is begun here and not while a line is written: a line can
+        be written inside a change to the gate's state that is taken back
+        afterwards, and the saved place must not go back across two parts."""
+        with self.lock:
+            # When the disk gets low the part being written is closed once,
+            # whatever its size: the owner can then remove everything before
+            # it from the page. Nothing is removed without the owner.
+            for_room = self.disk_low and not self._part_closed_for_room
+            if not self.disk_low:
+                self._part_closed_for_room = False
+            if self._closing_mark:
+                # the place was not saved after a part was closed (a full
+                # disk): tried again here, at every upkeep
+                try:
+                    self._save_place()
+                except sqlite3.Error:
+                    pass
+            if self.log.rotation_due() or (for_room and not self.log.broken):
+                self._close_part()
+            self.log.adopt_stray_texts()
+        # Read without the gate's lock: a closed part does not change, and
+        # a long one must not hold up the doors meanwhile.
+        damage = self.log.check_next_older()
+        part = self.log.damaged_part
+        if part is not None and self._meta("log_damaged_part") != str(part):
+            # Kept in the gate's state: the next start knows it at once.
+            # Tried again at every upkeep, should the state not take it now.
+            try:
+                self._set_meta("log_damaged_part", part)
+            except sqlite3.Error:
+                pass
+        if damage:
+            # the log takes no line now: the page says it, and the phone rings
+            self.ring_doorbell()
+
+    def _close_part(self):
+        """Close the part of the log being written and begin the next.
+
+        The new part takes the name `log.jsonl` in one step, and the place
+        in it can only be saved after that. A release from before the parts,
+        started between the two, would look for the old place in a file of
+        one line, call the log damaged and refuse every change, the one that
+        installs another release included; on a disk too full to save the
+        place, that state lasts (review of 2027-01-02, finding 1). So BEFORE
+        the step, in one write, the place is saved as "no place", which that
+        release takes without looking, and the real place under a second
+        name, which this release reads at its start and checks in full."""
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self._set_meta("log_at_closing", "%d:%s" % self.log.place())
+                self._set_meta("log_at", NO_PLACE)
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+        except sqlite3.Error:
+            # nothing has changed; said on the page, tried again next time
+            self.log.rotation_problem = STATE_NOT_WRITTEN
+            return
+        self._closing_mark = True
+        try:
+            self.log.rotate()
+            self._part_closed_for_room = self.disk_low
+        except LogUnavailable:
+            pass            # said on the page (log_parts.problem); tried again next time
+        try:
+            self._save_place()
+        except sqlite3.Error:
+            pass            # tried again at every upkeep
+
+    def _save_place(self):
+        """The place after the last line. The count and the fingerprint are
+        saved as ONE value: a stop between two saves would leave a pair that
+        matches no log."""
+        self._set_meta("log_at", "%d:%s" % self.log.place())
+        if self._closing_mark:
+            self.db.execute("DELETE FROM meta WHERE key='log_at_closing'")
+            self._closing_mark = False
 
     def _check_clock_jump(self):
         """Since the last tick, half a minute ago, the clock moved on by hours
@@ -418,9 +552,15 @@ class Gate:
     def write_log(self, kind: str, **data) -> int:
         with self.lock:
             seq = self.log.append(kind, **data)
-            # the count and the fingerprint are saved as ONE value: a stop
-            # between two saves would leave a pair that matches no log
-            self._set_meta("log_at", f"{self.log.seq}:{self.log.head}")
+            try:
+                self._save_place()
+            except sqlite3.Error:
+                # The line is in the log and its place could not be saved (no
+                # room at all, say). To the caller that is a log that cannot
+                # be written: a refusal still gets its answer, a change does
+                # not happen, a paid call is not made (review of 2027-01-02,
+                # note 8). The place is saved with the next line that can be.
+                raise LogUnavailable(STATE_NOT_WRITTEN) from None
             return seq
 
     def ring_doorbell(self):
@@ -452,9 +592,9 @@ class Gate:
         if door == "laptop":
             detail = {k: _plain(v) for k, v in detail.items()}
             source = detail.get("app") or "no token"
-            if not self._may_list(source):
+            if not self._may_list(source, code):
                 return {"ok": False, "error": code, "log_seq": None, "counted": True}
-        elif not _always and not self._may_list("page"):
+        elif not _always and not self._may_list("page", code):
             return {"ok": False, "error": code, "log_seq": None, "counted": True}
         try:
             seq = self.write_log("refused", door=door, error=code, **detail)
@@ -462,23 +602,41 @@ class Gate:
             seq = None
         return {"ok": False, "error": code, "log_seq": seq}
 
-    def _may_list(self, source: str) -> bool:
+    def _may_list(self, source: str, code: str = "?") -> bool:
+        """May this refusal have a log line of its own? Two limits, both per
+        source (one app's token, callers without a token, the page's door):
+        so many lines a minute, and so many an hour. Over the minute's limit
+        a refusal is counted in one line a minute. Over the hour's limit, or
+        while the disk is low, it is counted in one line an hour, which
+        gives the number for each kind of refusal."""
         with self.lock:
             self._flush_not_listed()
-            limit = LINES_PER_MINUTE_NO_TOKEN if source == "no token" else \
-                LINES_PER_MINUTE_PAGE if source == "page" else LINES_PER_MINUTE_PER_APP
-            if self.disk_low and source != "page":
-                limit = 0       # what is left of the disk is kept for the page
+            if source == "no token":
+                limit, hour_limit = LINES_PER_MINUTE_NO_TOKEN, LINES_PER_HOUR_NO_TOKEN
+            elif source == "page":
+                limit, hour_limit = LINES_PER_MINUTE_PAGE, LINES_PER_HOUR_PAGE
+            else:
+                limit, hour_limit = LINES_PER_MINUTE_PER_APP, LINES_PER_HOUR_PER_APP
+            this_hour = self._lines_this_hour.get(source, 0)
+            # what is left of a low disk is kept for the page
+            if this_hour >= hour_limit or (self.disk_low and source != "page"):
+                kinds = self._not_listed_this_hour.setdefault(source, {})
+                if code not in kinds and len(kinds) >= KINDS_IN_AN_HOURS_COUNT:
+                    code = "other"
+                kinds[code] = kinds.get(code, 0) + 1
+                return False
             used = self._lines_this_minute.get(source, 0)
             if used >= limit:
                 self._not_listed[source] = self._not_listed.get(source, 0) + 1
                 return False
             self._lines_this_minute[source] = used + 1
+            self._lines_this_hour[source] = this_hour + 1
             return True
 
     def _flush_not_listed(self, force: bool = False):
         """Once a minute: one line for the refusals that got none, and a look
-        at the free disk space."""
+        at the free disk space. Once an hour: one line per source for the
+        refusals that came after the hour's limit was reached."""
         with self.lock:
             minute = int(self.clock() // 60)
             if minute == self._minute and not force:
@@ -487,8 +645,52 @@ class Gate:
             previous, self._minute = self._minute, minute
             for source, n in sorted(counted.items()):
                 self._safe_log("refusals_counted", source=source, count=n, minute=previous)
+            hour = minute // 60
+            if hour != self._hour or force:
+                kinds, self._not_listed_this_hour = self._not_listed_this_hour, {}
+                self._lines_this_hour = {}
+                previous, self._hour = self._hour, hour
+                for source, by_kind in sorted(kinds.items()):
+                    self._safe_log("refusals_counted", source=source,
+                                   count=sum(by_kind.values()), hour=previous,
+                                   errors=dict(sorted(by_kind.items())))
+            self._save_counts()
             self.disk_ok()
             self._write_owed()
+
+    def _save_counts(self):
+        """Once a minute: the refusals counted since the hour's limit go
+        into the gate's state. They are in memory until the hour's line is
+        written, and a hard stop (power, kill) lost up to an hour of them
+        (review of 2027-01-02, finding 7). Now it loses a minute, as the
+        minute's counts always did."""
+        try:
+            if self._not_listed_this_hour:
+                self._set_meta("refusals_this_hour", json.dumps(
+                    {"hour": self._hour, "sources": self._not_listed_this_hour}))
+                self._counts_saved = True
+            elif self._counts_saved:
+                self.db.execute("DELETE FROM meta WHERE key='refusals_this_hour'")
+                self._counts_saved = False
+        except sqlite3.Error:
+            pass
+
+    def _counts_of_a_stopped_hour(self):
+        """At start: counts that were saved and never written as a line,
+        because the gate was stopped hard before the end of that hour."""
+        raw = self._meta("refusals_this_hour")
+        if raw is None:
+            return
+        try:
+            saved = json.loads(raw)
+            for source, by_kind in sorted(saved["sources"].items()):
+                self._owe("refusals_counted", source=str(source),
+                          count=sum(int(n) for n in by_kind.values()), hour=saved["hour"],
+                          errors={str(k): int(n) for k, n in sorted(by_kind.items())},
+                          found_at_start=True)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self._owe("refusals_counted", found_at_start=True, unreadable=True)
+        self.db.execute("DELETE FROM meta WHERE key='refusals_this_hour'")
 
     def disk_ok(self) -> bool:
         """Look at the free disk space now. Below the floor, nothing new that
@@ -529,13 +731,37 @@ class Gate:
         return written
 
     def _finish_call(self, ledger: int, state: str, actual, kind: str, line: dict,
-                     stop: dict | None = None):
+                     stop: dict | None = None, outcome: dict | None = None):
         """The end of a paid call, in one step: the money, the stop of an
         operation that cost more than its worst case, and a note of the log
         line that is owed. They are saved together, so a power loss cannot
         keep one and lose another. Then the line is written; if it cannot be
         written now, it is written late, as soon as the log works again.
-        Returns the line's number, or None."""
+        Returns the line's number, or None.
+
+        `outcome` is what a repeat of this call, under its number, will be
+        handed. It is stored in this same step, so the number never says
+        more or less than the money does. If the step fails, for lack of
+        room or for any other reason, it is made once more without the
+        outcome: the money is what must be saved, and a repeat is then told
+        "paid, answer not kept". (Review of 2027-01-02, finding 4: only a
+        database error was tried again, and an answer that could not be
+        stored left a paid call "in flight" and its operation busy.)"""
+        with self.lock:
+            try:
+                owed = self._settle(ledger, state, actual, kind, line, stop, outcome)
+            except Exception:
+                # whatever it was (no room, an outcome that cannot be stored):
+                # a step that failed without an outcome is passed on as before
+                if outcome is None:
+                    raise
+                owed = self._settle(ledger, state, actual, kind, line, stop, None)
+            written = self._write_owed(tuple(owed))
+        if stop or owed[0] not in written:
+            self.ring_doorbell()
+        return written.get(owed[0])
+
+    def _settle(self, ledger, state, actual, kind, line, stop, outcome) -> list:
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -545,7 +771,7 @@ class Gate:
                     self.db.execute(
                         "INSERT OR IGNORE INTO stopped_ops(operation,why,at) VALUES(?,?,?)",
                         (stop["operation"], stop["why"], self.clock()))
-                self.budgets.finish(ledger, state, actual)
+                self.budgets.finish(ledger, state, actual, outcome)
                 owed = [self.db.execute("INSERT INTO owed_lines(kind,data) VALUES(?,?)",
                                         (kind, json.dumps(line))).lastrowid]
                 if stop:
@@ -569,10 +795,7 @@ class Gate:
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
-            written = self._write_owed(tuple(owed))
-        if stop or owed[0] not in written:
-            self.ring_doorbell()
-        return written.get(owed[0])
+            return owed
 
     def app_by_token(self, token) -> dict | None:
         if not isinstance(token, str) or not token:
@@ -612,7 +835,8 @@ class Gate:
 
     def run_call(self, door: str, app: dict, op, data: bytes, model: str, limits: dict,
                  worst: int, over_per_call_ok: bool = False,
-                 request_id: str | None = None, standing_id: str | None = None) -> dict:
+                 request_id: str | None = None, standing_id: str | None = None,
+                 call: tuple | None = None) -> dict:
         """Make one paid call. The key is added here and nowhere else.
         `standing_id`: private data that goes out under a standing approval,
         not under the owner's own approval of this one request; its size is
@@ -639,10 +863,24 @@ class Gate:
         counted_on = self.phone.count_standing(standing_id, len(data)) if standing_id else None
         try:
             ledger = self.budgets.reserve(app, op, worst, over_per_call_ok,
-                                          op.max_in_flight if door == "laptop" else None)
+                                          op.max_in_flight if door == "laptop" else None, call)
         except BaseException:
             if standing_id:
                 self.phone.uncount_standing(counted_on, len(data))  # nothing was sent
+            raise
+        try:
+            # Asked once more now that the money is reserved. A key entered
+            # for a NEW account draws its line in the ledger after marking
+            # the provider "figure needed": a call that reserved after that
+            # line sees the mark here and stops, so nothing paid with the old
+            # key is ever counted on the new account.
+            self.phone.provider_may_be_used(op.provider.name)
+            if self.keys.get(op.provider.name) != key:
+                raise Refused("provider_figure_needed_again", provider=op.provider.name)
+        except BaseException:
+            self.budgets.release(ledger)    # nothing was sent
+            if standing_id:
+                self.phone.uncount_standing(counted_on, len(data))
             raise
         ctx = dict(app=app["app_id"], app_name=app["name"], operation=op.name, model=model,
                    ledger=ledger)
@@ -650,6 +888,8 @@ class Gate:
             ctx["request_id"] = request_id
         if standing_id:
             ctx["standing"] = standing_id
+        if call:
+            ctx["call_id"] = call[0]    # the log alone shows which call a repeat belongs to
         try:
             with self.lock:
                 body_hash = self.log.store_body(data)
@@ -719,11 +959,13 @@ class Gate:
         if leaked:
             return self._ended(door, ledger, state, cost, "answer_withheld", start, ctx,
                                stop=stop, answer=answer_hash, cost_micro=cost)
+        said = {"ok": True, "status": status, "answer": answer if answer is not None else text,
+                "cost_micro": cost}
         seq = self._finish_call(ledger, state, cost, "call_done",
                                 dict(start=start, status=status, answer=answer_hash,
-                                     cost_micro=cost, to_review=cost is None, **ctx), stop)
-        return {"ok": True, "status": status, "answer": answer if answer is not None else text,
-                "cost_micro": cost, "log_seq": seq}
+                                     cost_micro=cost, to_review=cost is None, **ctx), stop,
+                                outcome=said)
+        return {**said, "log_seq": seq, **({"number": "taken"} if call else {})}
 
     def _store_answer(self, text: str):
         try:
@@ -741,8 +983,13 @@ class Gate:
                ctx: dict, stop: dict | None = None, **detail) -> dict:
         """A paid call that ended without an answer for the caller."""
         seq = self._finish_call(ledger, state, actual, "refused",
-                                dict(door=door, error=code, start=start, **ctx, **detail), stop)
-        return {"ok": False, "error": code, "log_seq": seq}
+                                dict(door=door, error=code, start=start, **ctx, **detail), stop,
+                                outcome={"ok": False, "error": code})
+        out = {"ok": False, "error": code, "log_seq": seq}
+        if "call_id" in ctx:
+            # an end that gave the money back frees the number
+            out["number"] = "free" if state == "released" else "taken"
+        return out
 
 
 class LaptopDoor:
@@ -751,7 +998,8 @@ class LaptopDoor:
 
     REQUESTS = {
         "pair": {"code"},
-        "call": {"operation", "body", "needs_approval", "private", "note"},
+        "call": {"operation", "body", "needs_approval", "private", "note", "call_id",
+                 "seen_mark"},
         "collect": {"request_id"},
         "log": {"after"},
         "door_check": {"reached"},
@@ -832,6 +1080,70 @@ class LaptopDoor:
     def _call(self, app, p) -> dict:
         g = self.g
         g.phone.app_may_call(app)       # a paused app is refused before anything is looked at
+        # Every call carries a number the laptop made for it (`call_id`). A
+        # call sent again after a lost answer carries the same number, and
+        # is answered from what the first one came to: it is not paid again.
+        #
+        # From the look at the number on, every answer says what the gate
+        # knows of it (`number`): "taken", a call stands under it and this
+        # answer is what became of it; "free", no call stands under it and
+        # nothing is or was paid; "unknown", see below. An answer WITHOUT
+        # that word (a pause, a wrong token, a fault: all given before the
+        # look) says nothing about the call, and the laptop keeps the number.
+        call_id, seen = p.get("call_id"), p.get("seen_mark")
+        if call_id is None:
+            raise Refused("call_id_needed")
+        if not isinstance(call_id, str) or not CALL_ID.fullmatch(call_id):
+            raise Refused("bad_call_id")
+        if not (seen is None or (isinstance(seen, str) and CALL_ID.fullmatch(seen))):
+            raise Refused("bad_request")
+        # what was asked, without the note: the same number must ask the same
+        content = sha256_hex(json.dumps(
+            [p.get("operation"), p.get("body"), p.get("needs_approval") is True,
+             p.get("private") is True], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False).encode())
+        g.phone.expire_waiting()
+        try:
+            known = g.budgets.repeated_call(app, call_id, content)
+        except Refused as r:
+            r.answer = {**r.answer, "number": "taken"}
+            raise
+        if known is not None:
+            # answered from the store; its line is held to the limits of
+            # refusals, so a client in a loop cannot grow the log
+            if g._may_list(app["app_id"], "call_repeated"):
+                g._safe_log("call_repeated", app=app["app_id"], app_name=app["name"],
+                            call_id=call_id, **(
+                                {"request_id": known["request_id"]} if "request_id" in known
+                                else {}))
+            return {**known, "number": "taken"}
+        if seen is not None and seen != g.mark:
+            # A repeat of a call this gate knows nothing of, first sent to a
+            # gate with another mark. The mark is made anew at every start
+            # and written nowhere, so this gate was started since: after a
+            # plain restart the call never reached its money book; after a
+            # restore from a copy, or a gate built anew, it may have been
+            # paid before. The gate cannot tell which, and does not pay
+            # again. Before anything else, so also while on hold. (The
+            # gate's resume count stood here first. Review of 2027-01-02: a
+            # gate built anew starts at the same count, a restored one can
+            # be resumed to it, and one not yet on hold still has it.)
+            r = Refused("call_not_known_here", call_id=call_id)
+            r.answer = {"number": "unknown"}
+            raise r
+        try:
+            return self._new_call(app, p, (call_id, content))
+        except Refused as r:
+            # Refused before any money was reserved, or with it given back:
+            # no call stands under the number. Looked up, not taken for
+            # granted: should a later change refuse with the money still
+            # held, the answer says nothing and the laptop keeps the number.
+            if "number" not in r.answer and not g.budgets.number_taken(app, call_id):
+                r.answer = {"number": "free", **r.answer}
+            raise
+
+    def _new_call(self, app, p, call) -> dict:
+        g = self.g
         op, data, model, limits, worst = g.check_call(app, p.get("operation"), p.get("body"))
         marked, private, note = p.get("needs_approval"), p.get("private"), p.get("note", "")
         # only a real true or false counts: 1, "yes" and the like are refused
@@ -853,8 +1165,10 @@ class LaptopDoor:
         if caps is not None and worst > caps[0]:
             reasons.append("over the app's per-call limit")
         if reasons:
-            return g.phone.create_waiting(app, op, data, model, worst, reasons, note)
-        return g.run_call("laptop", app, op, data, model, limits, worst, standing_id=standing)
+            return {**g.phone.create_waiting(app, op, data, model, worst, reasons, note, call),
+                    "number": "taken"}      # tied to the request that waits now
+        return g.run_call("laptop", app, op, data, model, limits, worst, standing_id=standing,
+                          call=call)
 
     def _collect(self, app, p) -> dict:
         return self.g.phone.collect(app, p.get("request_id"))
@@ -866,4 +1180,7 @@ class LaptopDoor:
         after = p.get("after", 0)
         if isinstance(after, bool) or not isinstance(after, int) or after < 0:
             raise Refused("bad_request")
-        return {"ok": True, "lines": self.g.log.read_lines(after), "head": self.g.log.head}
+        # `gate_mark`: this start's mark. The client keeps it beside the
+        # number of each call it sends, and sends it with a repeat (see _call).
+        return {"ok": True, "lines": self.g.log.read_lines(after), "head": self.g.log.head,
+                "gate_mark": self.g.mark}

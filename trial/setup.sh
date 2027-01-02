@@ -39,8 +39,8 @@ MARKER=/var/lib/chuck-gate-setup-done
 
 # --- filled in when a release is made (decision 3 settles the address) -------
 RELEASE_URL="https://raw.githubusercontent.com/thewildshoe/chuck-gate/main/releases"            # where release archives are fetched
-RELEASE_FINGERPRINT="3b36877233983952d75c047674b016b48130f2f7b9d47fc087859dc2216430df" # names the release folder
-RELEASE_SHA256="e4fa9c9675bf932dbdc2a82f058f9e4a3ab8b3ad5510dffd0ed4a8f6fba5a650"      # checked before anything is unpacked
+RELEASE_FINGERPRINT="9889940ea0a45299b5f9b9cf9c2fc2ea6281f5f26f8d07042ec969ba54b6c809" # names the release folder
+RELEASE_SHA256="2297eb635c2456de5d3904c08d5aae8385ec8a50a86485a160f30c9402b197cb"      # checked before anything is unpacked
 TRIAL=1   # 1: made-up provider and made-up key (step 5). 0: real settings (step 9).
 # -----------------------------------------------------------------------------
 

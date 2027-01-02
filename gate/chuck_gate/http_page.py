@@ -89,7 +89,7 @@ def make_page_server(gate, host: str, port: int, tls=None) -> _Door:
         def _outside(self, why: str):
             """A request that did not come from the page itself. Counted like
             refusals at the laptop's door, so it cannot fill the log."""
-            if gate._may_list("page, from outside"):
+            if gate._may_list("page, from outside", "not_from_the_page"):
                 out = gate.refuse("page", "not_from_the_page", _always=True, why=why)
             else:
                 out = {"ok": False, "error": "not_from_the_page", "log_seq": None,

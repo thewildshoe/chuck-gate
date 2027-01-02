@@ -14,12 +14,14 @@ import inspect
 import json
 import os
 import secrets
+import sqlite3
 import datetime
 import re
 import time
 import zoneinfo
 
 from . import webauthn
+from .auditlog import REMOVED
 from .budgets import is_amount
 from .errors import LogUnavailable, Refused
 from .keys import acceptable_key
@@ -44,6 +46,10 @@ COMPARISON_SECONDS = 7 * 24 * 3600
 # A finished month's final figure is asked for from the second day (UTC) of the
 # next month: on the first, a provider's usage page may still be filling in.
 FINAL_FIGURE_FROM_DAY = 2
+# The old account's last figure, asked after the key of a new account was
+# entered, is taken from this long after the change, for the same reason: it
+# is taken once (review of 2027-01-02, finding 14).
+OLD_ACCOUNT_FIGURE_WAIT_SECONDS = 24 * 3600.0
 # A standing approval for private data ends, and lets out only so much a day.
 # The owner sets both; these are only the widest values the gate takes.
 STANDING_DAYS_MAX = 366
@@ -79,6 +85,10 @@ TEST_RING_GAP_SECONDS = 60.0
 # the laptop says "closed" since: its later word does not take it back.
 DOOR_ALERT_GAP_SECONDS = 24 * 3600.0
 DOOR_WARNING_SECONDS = 7 * 24 * 3600.0
+# when older parts of the log are removed: how long a stored result that the
+# laptop has not collected yet is still kept, counted from the end of the
+# request's waiting time
+RESULT_KEPT_UNCOLLECTED_SECONDS = 7 * 24 * 3600.0
 _CODE = re.compile(r"^[a-z0-9_]{1,40}$")
 _HEX = re.compile(r"^[0-9a-f]{8,64}$")
 
@@ -101,6 +111,9 @@ CREATE TABLE IF NOT EXISTS requests (
     body BLOB NOT NULL, body_hash TEXT NOT NULL, worst INTEGER NOT NULL, reasons TEXT NOT NULL,
     note TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL,
     refused_while_waiting INTEGER NOT NULL DEFAULT 0, result TEXT);
+-- a result the laptop's door handed out at least once (a table of its own, so
+-- that a release from before it reads `requests` as it always did)
+CREATE TABLE IF NOT EXISTS results_handed (request_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS standing (
     id TEXT PRIMARY KEY, app_id TEXT NOT NULL, operation TEXT NOT NULL,
     max_bytes INTEGER NOT NULL, created REAL NOT NULL);
@@ -169,6 +182,7 @@ class Phone:
         self._signer = None     # the approver that confirmed the change being made
         gate.db.executescript(SCHEMA)
         self._move_standing_counts()
+        self._finish_key_changes()
         if gate._meta("first_start") is None:
             # A new gate knows nothing. Its only root of trust is the setup
             # code the owner made up when creating the server.
@@ -573,6 +587,8 @@ class Phone:
             g._set_meta("results_after:" + app_id, last)
             g.db.execute("UPDATE requests SET result=NULL WHERE app_id=? AND result IS NOT NULL",
                          (app_id,))
+            # ... and so is what was kept for a repeat of its calls
+            g.budgets.forget_outcomes_of(app_id)
 
     def _change_grant(self, app: str, operation: str) -> dict:
         if operation not in self.g.ops.operations:
@@ -586,19 +602,146 @@ class Phone:
                           (self._app(app), operation))
         return {}
 
-    def _change_set_key(self, provider: str, key: str) -> dict:
-        if provider not in self.g.ops.providers:
+    def _account_from(self, provider: str) -> dict | None:
+        """Where in the ledger the account begins whose key is in place now,
+        if the owner said at a key change that the key is of a new account."""
+        raw = self.g._meta("account_from:" + provider)
+        return json.loads(raw) if raw else None
+
+    def _account_month(self, provider: str, month: str) -> int:
+        """What the gate counts in one month for the account whose key is in
+        place now: what that account's own usage page is compared with."""
+        began = self._account_from(provider)
+        after = began["after"] if began and began["month"] == month else 0
+        return self.g.budgets.provider_month(provider, month, after)
+
+    def _old_account(self, provider: str) -> dict | None:
+        """The old account whose last figure is still to be typed, if any."""
+        raw = self.g._meta("old_account_figure:" + provider)
+        return json.loads(raw) if raw else None
+
+    def _change_set_key(self, provider: str, key: str, same_account=None) -> dict:
+        g = self.g
+        if provider not in g.ops.providers:
             raise Refused("unknown_provider")
         if not acceptable_key(key):
             raise Refused("bad_key")
-        # A new key may belong to another account at the provider, with its
-        # own spending. No paid call until the owner has typed that provider's
-        # figure once more. Marked BEFORE the key is saved: if the gate stops
-        # between the two, the figure is asked for once too often, and never
-        # a new key used without it.
-        self.g._set_meta("figure_needed:" + provider, "after a key change")
-        self.g.keys.set(provider, key)
-        return {}
+        # A provider that had a key before: the owner says whether the new key
+        # belongs to the same account there. Said by a tap, never guessed:
+        # with a key of ANOTHER account, that account's figure would be
+        # compared with what the gate spent in the whole month, the old
+        # account's part included, and that much spending outside the gate
+        # on the new account would go unseen.
+        known = g.keys.get(provider) is not None or g.db.execute(
+            "SELECT 1 FROM provider_figures WHERE provider=?", (provider,)).fetchone() is not None
+        if known and type(same_account) is not bool:
+            raise Refused("say_same_account_or_new", provider=provider)
+        new_account = known and same_account is False
+        with g.lock:
+            if new_account:
+                if g.db.execute("SELECT 1 FROM stopped_providers WHERE provider=?",
+                                (provider,)).fetchone():
+                    # The stop, and the difference it holds, belong to the old
+                    # account. Lifted or counted under the new one, it would
+                    # be lost or land on the wrong account's count. Nothing is
+                    # spent there meanwhile: the provider is stopped.
+                    raise Refused("settle_the_stop_first", provider=provider)
+                if self._old_account(provider) is not None:
+                    # one old account's last figure at a time
+                    raise Refused("old_account_figure_first", provider=provider)
+            g.db.execute("BEGIN IMMEDIATE")     # all of it, or the key is not changed
+            try:
+                # A new key may belong to another account at the provider,
+                # with its own spending. No paid call until the owner has
+                # typed that provider's figure once more. Marked BEFORE the
+                # key is saved: if the gate stops between the two, the figure
+                # is asked for once too often, and never a new key used
+                # without it.
+                g._set_meta("figure_needed:" + provider, "after a key change")
+                if new_account:
+                    # Taken after the mark above: a call that reserved its
+                    # money later than this sees the mark and does not run.
+                    month, through = g.budgets.day_month()[1], g.budgets.last_entry()
+                    began = self._account_from(provider)
+                    g._set_meta("old_account_figure:" + provider, json.dumps({
+                        "month": month, "through": through, "at": g.clock(),
+                        "after": began["after"] if began and began["month"] == month else 0}))
+                    # What "new account" changes here is only right once the
+                    # key is in the key file, and that is written after this
+                    # is saved. So the state also says how to take it back
+                    # (review of 2027-01-02, finding 13): without that, a
+                    # stop between the two left "new account" recorded with
+                    # the OLD key in place, and its calls would be compared
+                    # with the new account's page.
+                    g._set_meta("key_change:" + provider, json.dumps({
+                        "file": self._key_file_now(),
+                        "account_from": g._meta("account_from:" + provider)}))
+                    g._set_meta("account_from:" + provider, json.dumps({
+                        "month": month, "after": through, "at": g.clock()}))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        try:
+            g.keys.set(provider, key)
+        except Exception:
+            if new_account:
+                self._take_back_new_account(provider)
+            raise
+        if new_account:
+            try:
+                g.db.execute("DELETE FROM meta WHERE key=?", ("key_change:" + provider,))
+            except sqlite3.Error:
+                pass        # looked at again at the next start
+        return {"new_account": new_account}
+
+    def _key_file_now(self) -> list:
+        """Which file the key file is right now. Writing a key puts a new
+        file in its place, so this tells "written since" without the state
+        ever holding anything of a key."""
+        st = os.stat(self.g.keys.path)
+        return [st.st_ino, st.st_mtime_ns, st.st_size]
+
+    def _take_back_new_account(self, provider: str):
+        """The key of a new account did not reach the key file: the account
+        the gate counts for is the one from before again. The figure stays
+        asked for (once too often, never too seldom), and the owner enters
+        the key again."""
+        g = self.g
+        with g.lock:
+            raw = g._meta("key_change:" + provider)
+            if raw is None:
+                return
+            before = json.loads(raw).get("account_from")
+            g.db.execute("BEGIN IMMEDIATE")
+            try:
+                if before is None:
+                    g.db.execute("DELETE FROM meta WHERE key=?", ("account_from:" + provider,))
+                else:
+                    g._set_meta("account_from:" + provider, before)
+                g.db.execute("DELETE FROM meta WHERE key IN (?,?)",
+                             ("old_account_figure:" + provider, "key_change:" + provider))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        g._safe_log("key_change_not_finished", provider=provider)
+
+    def _finish_key_changes(self):
+        """At start: a key change for a new account that the gate was
+        stopped in. If the key file is still the file it was, the key never
+        got there and the change is taken back; else it is complete."""
+        g = self.g
+        for name, raw in g.db.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'key_change:%'").fetchall():
+            try:
+                written = json.loads(raw)["file"] != self._key_file_now()
+            except (ValueError, TypeError, KeyError, OSError):
+                written = True      # cannot tell: left as the owner approved it
+            if written:
+                g.db.execute("DELETE FROM meta WHERE key=?", (name,))
+            else:
+                self._take_back_new_account(name.split(":", 1)[1])
 
     def _change_set_budget(self, app: str, per_call: int, daily: int, monthly: int) -> dict:
         if not all(is_amount(v) for v in (per_call, daily, monthly)):
@@ -759,7 +902,7 @@ class Phone:
             # like that, they would hide the same amount spent outside the
             # gate, and clearing them afterwards would not bring it back.
             raise Refused("clear_the_review_pile_first", provider=provider)
-        mine = g.budgets.provider_month(provider, month)
+        mine = self._account_month(provider, month)
         difference = micro - mine
         if g._meta("first_figure:" + provider) is None:
             # kept once: the next months' first comparisons ask for the final
@@ -861,7 +1004,7 @@ class Phone:
             raise Refused("provider_not_in_use_then", provider=provider, month=month)
         if g.budgets.in_review(provider, month):
             raise Refused("clear_the_review_pile_first", provider=provider)
-        mine = g.budgets.provider_month(provider, month)
+        mine = self._account_month(provider, month)
         difference = micro - mine
         stopped = difference > int(g._meta("comparison_tolerance", COMPARISON_TOLERANCE_MICRO))
         with g.lock:
@@ -895,6 +1038,52 @@ class Phone:
             g.ring_doorbell()
         return {"stopped": stopped, "month": month, "gate_micro": mine,
                 "difference_micro": difference}
+
+    def _change_enter_old_account_figure(self, provider: str, micro: int) -> dict:
+        """After the key of a NEW account was entered: the owner opens the OLD
+        account's usage page once more and types what it shows for the month
+        of the change. It is compared with what the gate spent on that
+        account in that month. Higher by more than the tolerance: someone
+        else spent on the old key. The old account is no longer used by the
+        gate, so nothing is stopped; the difference is counted at once
+        against the total cap, written to the log, and the doorbell rings."""
+        g = self.g
+        if provider not in g.ops.providers:
+            raise Refused("unknown_provider")
+        if not is_amount(micro):
+            raise Refused("bad_amount")
+        with g.lock:
+            ask = self._old_account(provider)
+            if ask is None:
+                raise Refused("no_old_account_figure_due", provider=provider)
+            month = ask["month"]
+            if g.clock() < ask["at"] + OLD_ACCOUNT_FIGURE_WAIT_SECONDS:
+                # Minutes after the change the old account's usage page may
+                # not show its last calls yet: a figure typed now could be
+                # too low, would be taken as in line, and is never asked
+                # for again.
+                raise Refused("too_early_for_old_account_figure", provider=provider,
+                              taken_from=ask["at"] + OLD_ACCOUNT_FIGURE_WAIT_SECONDS)
+            if g.budgets.in_review(provider, month):
+                raise Refused("clear_the_review_pile_first", provider=provider)
+            mine = g.budgets.provider_month(provider, month, ask["after"], ask["through"])
+            difference = micro - mine
+            over = difference > int(g._meta("comparison_tolerance", COMPARISON_TOLERANCE_MICRO))
+            g.db.execute("BEGIN IMMEDIATE")     # counted and no longer asked, or neither
+            try:
+                if over:
+                    g.budgets.carry_over(provider, difference, month, old_account=True)
+                g.db.execute("DELETE FROM meta WHERE key=?", ("old_account_figure:" + provider,))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        if over:
+            g._safe_log("old_account_difference", provider=provider, month=month,
+                        provider_micro=micro, gate_micro=mine, difference_micro=difference)
+            g.ring_doorbell()
+        return {"month": month, "gate_micro": mine, "difference_micro": difference,
+                "counted_micro": difference if over else 0}
 
     def _change_resume_provider(self, provider: str) -> dict:
         """Spend at a stopped provider again. The difference is counted from
@@ -978,7 +1167,18 @@ class Phone:
                          "gate_micro_then": t[1] if t else None, "typed_at": t[2] if t else None,
                          "due": t is None and taken, "taken_now": taken,
                          "lifts_stop": self._stopped_for(provider) == last}
+            began, old = self._account_from(provider), self._old_account(provider)
+            if final is not None and began is not None and began["month"] > last:
+                # that month ended before the new account's key was entered:
+                # its final figure stands on the OLD account's page
+                final["of_old_account"] = True
             out.append({"provider": provider,
+                        "old_account": {
+                            "month": old["month"], "since": old["at"],
+                            "taken_from": old["at"] + OLD_ACCOUNT_FIGURE_WAIT_SECONDS,
+                            "taken_now": now >= old["at"] + OLD_ACCOUNT_FIGURE_WAIT_SECONDS,
+                        } if old else None,
+                        "new_account_since": began["at"] if began else None,
                         "typed_micro": f[1] if f else None, "typed_at": f[3] if f else None,
                         "gate_micro_then": f[2] if f else None,
                         "key_changed_since": again and f is not None,
@@ -1057,14 +1257,24 @@ class Phone:
         return self.g.updates.fetch(fingerprint)
 
     @page_request
-    def check_saved_place(self, epoch, lines, fingerprint):
+    def check_saved_place(self, epoch, lines, fingerprint, removed_through=None):
         """The phone's browser keeps the place in the log it last saw. A log
         that ends before that place, or differs at it, was put back from a
-        backup or changed: the gate goes on hold."""
+        backup or changed: the gate goes on hold.
+
+        `removed_through`: the number of the last part of the log this phone
+        has seen removed (the owner removes parts on the page, so the phone
+        knows). The gate finishes a removal that was cut off, by the number
+        in its own state. Whoever can write that state could so have the
+        gate erase the older parts itself, with no approver, and the kept
+        log would not show it (review of 2027-01-02, finding 4). If more is
+        gone than this phone saw go, the gate goes on hold."""
         g = self.g
         if type(epoch) is not int or type(lines) is not int or lines < 0 \
                 or not 0 <= epoch <= EPOCH_MAX \
-                or not isinstance(fingerprint, str) or len(fingerprint) != 64:
+                or not isinstance(fingerprint, str) or len(fingerprint) != 64 \
+                or not (removed_through is None or
+                        (type(removed_through) is int and 0 <= removed_through <= EPOCH_MAX)):
             raise Refused("bad_request")
         with g.lock:
             mine = int(g._meta("epoch", 0))
@@ -1081,22 +1291,59 @@ class Phone:
                 # place is from the gate that was here before a rebuild: the
                 # page throws it away.
                 verdict = "gate_in_setup"
-            elif epoch < mine:
-                verdict = "saved_before_last_resume"
-            elif epoch > mine or lines > g.log.seq:
+            elif epoch > mine or (epoch == mine and lines > g.log.seq):
                 verdict = "log_is_behind"
                 g.put_on_hold("the phone has seen a later place in the log than this "
                               "log has: restored from a backup?", _from_page=True,
                               phone_lines=lines, log_lines=g.log.seq)
-            elif lines and fingerprint != (g.log.head if lines == g.log.seq
-                                           else g.log.head_at(lines)):
-                verdict = "log_differs"
-                g.put_on_hold("the log differs from the place the phone saved", _from_page=True,
-                              at_line=lines)
+            elif removed_through is not None and g.log.removed_through > removed_through:
+                # Looked at BEFORE the resume count: the count stands in the
+                # same state file as the number of removed parts, and raised
+                # by one with it, "saved before the last resume" would have
+                # answered first and this comparison never been made (second
+                # check of 2027-01-02, A). The phone that really resumed the
+                # gate has dropped its number on the page and sends none.
+                verdict = "parts_removed_unseen"
+                g.put_on_hold("older parts of the log are gone, and the phone did not see "
+                              "them removed", _from_page=True,
+                              removed_through=g.log.removed_through, phone_saw=removed_through)
+            elif epoch < mine:
+                verdict = "saved_before_last_resume"
+            elif lines and (differs := self._place_differs(lines, fingerprint)):
+                if differs == REMOVED:
+                    # The place lies in a part of the log the owner removed:
+                    # it cannot be compared any more. That is said, and it
+                    # is no reason for a hold: the owner approved the removal.
+                    verdict = "place_removed"
+                else:
+                    verdict = "log_differs"
+                    g.put_on_hold("the log differs from the place the phone saved",
+                                  _from_page=True, at_line=lines)
             else:
                 verdict = "same_log"
             return {"verdict": verdict, "epoch": mine, "lines": g.log.seq,
-                    "fingerprint": g.log.head, "on_hold": g.hold() is not None}
+                    "fingerprint": g.log.head, "removed_through": g.log.removed_through,
+                    "on_hold": g.hold() is not None}
+
+    def _place_differs(self, lines: int, fingerprint: str):
+        """False if the log has this fingerprint at this line; REMOVED if the
+        line lies in a part the owner removed; True otherwise. The place at
+        the end of the log, the usual one, is compared without reading."""
+        log = self.g.log
+        at = log.head if lines == log.seq else log.head_at(lines)
+        if at == fingerprint:
+            return False
+        # The release before this one counts lines within the newest part,
+        # and the phone saves its place under whichever release runs. A
+        # place saved under that release, read as a line of the whole log,
+        # is another line: the gate held, with words that read like
+        # tampering, or said "removed" (review of 2027-01-02, finding 2).
+        # So the same number is also looked at counted inside the newest
+        # part. The fingerprint is still the one thing compared.
+        if log.base and lines <= log.seq - log.base and \
+                log.head_at(log.base + lines) == fingerprint:
+            return False
+        return REMOVED if at == REMOVED else True
 
     def upkeep(self):
         """From the gate's tick: things the phone should hear about once."""
@@ -1116,7 +1363,9 @@ class Phone:
             # more when another provider becomes due later in that week
             due = sorted([c["provider"] for c in self._comparison() if c["due"]] +
                          [c["provider"] + ":" + c["last_month"]["month"] for c in self._comparison()
-                          if c.get("last_month") and c["last_month"]["due"]])
+                          if c.get("last_month") and c["last_month"]["due"]] +
+                         [c["provider"] + ":old account" for c in self._comparison()
+                          if c.get("old_account") and c["old_account"]["taken_now"]])
             rang = f"{int(now // COMPARISON_SECONDS)}:{','.join(due)}"
             if self.ready and due and g._meta("comparison_rang") != rang:
                 g._set_meta("comparison_rang", rang)
@@ -1253,7 +1502,7 @@ class Phone:
                 g.refuse("page", "approval_expired", _always=True, request_id=rid, app=app_id)
 
     def create_waiting(self, app: dict, op, data: bytes, model: str, worst: int,
-                       reasons: list[str], note: str) -> dict:
+                       reasons: list[str], note: str, call: tuple | None = None) -> dict:
         """Store the exact request. If it is approved, this stored copy runs.
 
         Up to MAX_WAITING_PER_APP of one app wait at a time, never the same
@@ -1272,6 +1521,10 @@ class Phone:
             # pause check a moment before the owner pressed "pause" must not
             # come to wait, and ring, after it.
             self.app_may_call(app)
+            if call is not None and g.budgets.number_taken(app, call[0]):
+                r = Refused("call_in_progress")     # the same number, in the same moment
+                r.answer = {"number": "taken"}
+                raise r
             waiting = g.db.execute(
                 "SELECT id, expires, operation, body_hash FROM requests WHERE app_id=? "
                 "AND state='waiting' ORDER BY created, rowid", (app["app_id"],)).fetchall()
@@ -1304,7 +1557,8 @@ class Phone:
                 seq = g.write_log("approval_requested", request_id=rid, app=app["app_id"],
                                   app_name=app["name"], operation=op.name, model=model,
                                   body=body_hash, bytes=len(data), worst_micro=worst,
-                                  reasons=reasons, wait=wait)
+                                  reasons=reasons, wait=wait,
+                                  **({"call_id": call[0]} if call else {}))
             except LogUnavailable:
                 raise Refused("log_unavailable") from None
             expires = now + WAIT_SECONDS[wait]
@@ -1320,6 +1574,9 @@ class Phone:
                      json.dumps(reasons), note, now, expires))
                 g.db.execute("INSERT INTO request_rings(request_id,wait,arrival_rang,"
                              "reminder_rang) VALUES(?,?,?,0)", (rid, wait, int(rings_now)))
+                if call is not None:
+                    # the number is tied to this request, whatever becomes of it
+                    g.budgets._take_number(app, call, request_id=rid)
                 g.db.execute("COMMIT")
             except BaseException:
                 g.db.execute("ROLLBACK")
@@ -1409,6 +1666,57 @@ class Phone:
     def _change_no_quiet_hours(self) -> dict:
         self.g.db.execute("DELETE FROM meta WHERE key='quiet_hours'")
         return {}
+
+    def _change_remove_old_log(self, through: int) -> dict:
+        """Free disk space: remove the log's oldest parts, up to and
+        including part `through`, with the request texts kept beside them,
+        and empty the stored results and texts of requests whose waiting
+        time ended before the first line that stays. A result the laptop
+        has not collected yet is kept for RESULT_KEPT_UNCOLLECTED_SECONDS:
+        it was paid for, and after a part closed for a low disk "before
+        the first line that stays" reaches almost to now (review of
+        2027-01-02, finding 6).
+
+        The gate removes nothing on its own. Below the disk's floor it makes
+        no paid call, and until this existed only a rebuild helped (second
+        outside review of 2026-12-31). Only parts that were checked since
+        the gate started can go, never the part being written. What the
+        removed lines said is gone; that they existed stays on record: the
+        oldest part kept begins with their number and last fingerprint, and
+        this change and its result are lines of the log."""
+        g, log = self.g, self.g.log
+        if type(through) is not int or not log.removed_through < through < log.volume:
+            raise Refused("no_such_part")
+        if any(k <= through for k in log.unchecked):
+            raise Refused("part_not_checked_yet")
+        # saved first: a removal that is cut off is finished at the next start
+        g._set_meta("log_removed_through", through)
+        out = log.remove_through(through)
+        emptied = kept = 0
+        if out["cut_ts"] is not None:
+            # Rows are never deleted: the order of their numbers decides
+            # which results a token may fetch (see _forget_results).
+            old = "state NOT IN ('waiting','running') AND expires<?"
+            waited_for = ("result IS NOT NULL AND expires>=? AND id NOT IN "
+                          "(SELECT request_id FROM results_handed)")
+            args = (out["cut_ts"], g.clock() - RESULT_KEPT_UNCOLLECTED_SECONDS)
+            kept = g.db.execute(f"SELECT COUNT(*) FROM requests WHERE {old} AND {waited_for}",
+                                args).fetchone()[0]
+            emptied = g.db.execute(
+                f"UPDATE requests SET result=NULL, body=x'' WHERE {old} AND NOT ({waited_for}) "
+                "AND (result IS NOT NULL OR length(body)>0)", args).rowcount
+            # of a kept one only the result is still needed, not what was asked
+            g.db.execute(f"UPDATE requests SET body=x'' WHERE {old} AND length(body)>0",
+                         args[:1])
+            g.db.execute("DELETE FROM results_handed WHERE request_id IN "
+                         "(SELECT id FROM requests WHERE result IS NULL)")
+        g._safe_log("log_parts_removed", through=through, lines=out["lines"],
+                    freed_bytes=out["freed_bytes"], requests_emptied=emptied,
+                    results_kept=kept)
+        g.disk_ok()
+        return {"removed_through": through, "removed_lines": out["lines"],
+                "freed_bytes": out["freed_bytes"], "requests_emptied": emptied,
+                "results_kept": kept}
 
     def _change_ring_once(self) -> dict:
         """A test ring, asked for with the approver, at most once a minute."""
@@ -1575,8 +1883,17 @@ class Phone:
         except Exception as e:
             result = g.refuse("page", "internal_error", _always=True, request_id=request_id,
                               fault=type(e).__name__)
-        g.db.execute("UPDATE requests SET state=?, result=? WHERE id=?",
-                     ("done" if result.get("ok") else "failed", json.dumps(result), request_id))
+        with g.lock:
+            # A result belongs to the token that asked. If that token was
+            # cancelled or replaced while the call was at the provider, the
+            # answer is not kept: nobody could ever fetch it, and nothing
+            # would remove it (review of 2026-12-31, part four, U2).
+            asked = g.db.execute("SELECT rowid FROM requests WHERE id=?",
+                                 (request_id,)).fetchone()[0]
+            kept = asked > int(g._meta("results_after:" + app_id, 0))
+            g.db.execute("UPDATE requests SET state=?, result=? WHERE id=?",
+                         ("done" if result.get("ok") else "failed",
+                          json.dumps(result) if kept else None, request_id))
         return {"ran": bool(result.get("ok")), "error": result.get("error"),
                 "cost_micro": result.get("cost_micro")}
 
@@ -1607,7 +1924,8 @@ class Phone:
                 elif name in ("request_id", "fingerprint"):
                     ok = isinstance(value, str) and bool(_HEX.match(value))
                 else:
-                    ok = name in ("worst_micro", "cost_micro", "bytes") and type(value) is int
+                    ok = name in ("worst_micro", "cost_micro", "bytes", "count") \
+                        and type(value) is int
                 if ok:
                     facts[name] = value
             kind = line.get("kind")
@@ -1692,6 +2010,13 @@ class Phone:
             out["result_withheld"] = "app_paused"
         elif row[2] > int(g._meta("results_after:" + app["app_id"], 0)):
             out["result"] = json.loads(row[1])
+            try:
+                # remembered, so that freeing disk space can tell a result
+                # the laptop has from one it still waits for
+                g.db.execute("INSERT OR IGNORE INTO results_handed(request_id) VALUES(?)",
+                             (request_id,))
+            except sqlite3.Error:
+                pass        # then it counts as not collected, and is kept longer
         # else: asked with a token that has since been cancelled or replaced.
         # The state is told, the result is not (see _forget_results).
         return out
@@ -1758,6 +2083,7 @@ class Phone:
                 "log_epoch": int(g._meta("epoch", 0)),
                 "log_broken": g.log.broken,
                 "log_fingerprint": g.log.head, "log_lines": g.log.seq,
+                "log_parts": g.log.parts(),
                 "clock_behind_log": now < g.log.last_ts,
                 "clock_behind_log_until": g.log.last_ts if now < g.log.last_ts else None,
                 "disk_low": g.disk_low,
